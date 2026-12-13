@@ -133,16 +133,23 @@ one person, use the single-staff payroll call shown at the end of the report.
 
 ## Endpoints
 
-Every request except `/health` needs `Authorization: Bearer <API_KEY>`.
+Every request except `/health` needs `Authorization: Bearer <API_KEY>`, or a
+**bot key** (`apb.…`, made in the app: Settings → AI Assistant Access). A bot key
+only reaches its own business (`/biz/list` shows just that one) and can't add
+staff or call `/notify/run`; switching it off in the app stops it at once. It is
+what the MCP server in [`../mcp`](../mcp) uses.
 Errors come back as `{"error": {"code", "message"}}`. Responses never include
 passwords, PINs or selfie images.
 
 | Method | Path | What it does |
 | --- | --- | --- |
 | GET | `/health` | Liveness check (no key needed) |
+| GET | `/me` | Which key this is: `{"role":"admin"}`, or the bot's name and business |
 | GET | `/biz/list` | All businesses (super admin) |
 | GET | `/biz/{bizId}/staff` | List staff |
 | POST | `/biz/{bizId}/staff` | Add staff |
+| GET | `/biz/{bizId}/today` | Who is in today (`?date=YYYY-MM-DD` for another day): in, out, not_in, leave, weekly_off, holiday |
+| GET | `/biz/{bizId}/requests` | Leave / advance requests (`?status=pending` default, `approved`, `rejected`, `all`) |
 | GET | `/biz/{bizId}/attendance/{YYYY-MM}` | Month's attendance with anomaly flags |
 | GET | `/biz/{bizId}/attendance/{YYYY-MM-DD}/{staffId}` | One day's record |
 | PATCH | `/biz/{bizId}/attendance/{YYYY-MM-DD}/{staffId}` | Edit or add a session |

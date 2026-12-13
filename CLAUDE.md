@@ -26,6 +26,17 @@
   sent within seconds), `worker/src/webpush.js` (VAPID + encryption).
   App side: Settings → Notifications (`renderOwnerPush`, `enableOwnerPush`).
   Tests: `cd worker && npm test` (Firestore emulator).
+  Bot keys (`apb.<bizId>.<secret>`, SHA-256 stored at `businesses/{biz}/bots/{hash}`)
+  reach only their own business, can't add staff or run notifications; edits carry
+  `lastApiEdit.by: "bot:<name>"`. Made in Settings → AI Assistant Access (`renderBots`,
+  `createBotKey`, `toggleBotKey`, `deleteBotKey`).
+- `mcp/` — AttendPro MCP server for Hermes (v1.31.0), like the orders and LathePro ones:
+  Node 20+, `@modelcontextprotocol/sdk`, `zod`; `server.js` (tools: today, list_staff,
+  attendance, day_record, fix_punch, remove_session, autofix_double_taps, payroll,
+  salary_slip, give_advance, requests), `lib/api.js` (calls the Worker with the bot key),
+  `lib/util.js` (staff by name, "9:30 pm" times), `setup.sh` (installs into Hermes on the
+  Mac), `README.md`. Tests: `npm test`, `npm run test:e2e` (server → Worker → emulator).
+  It has no pay maths of its own: payroll comes from the Worker.
 
 ## Pending requests (do in the next update, then remove from here)
 - Tab bar runs off the right edge on phones (Payroll/Staff/Settings hidden

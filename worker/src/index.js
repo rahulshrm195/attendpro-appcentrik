@@ -1,15 +1,17 @@
 // AttendPro API — Cloudflare Worker
 // All routes except /health and /ping/punch need:  Authorization: Bearer <API_KEY>
+// or a bot key (apb.<bizId>.<secret>, made in the app: Settings → AI Assistant Access),
+// which only reaches its own business and can't add staff or run notifications.
 // See worker/README.md for setup and endpoint reference.
 
 import { createFirestore, newId, FirestoreError } from './firestore.js';
 import {
   todayStr, localParts, localHHMM, isValidDate, isValidHHMM, isLateAt, sessionTimes, rollup,
-  detectAnomalies, publicRecord, planDoubleTapFix, reviewFlags, minsToHM,
+  detectAnomalies, publicRecord, planDoubleTapFix, reviewFlags, minsToHM, fmt12,
 } from './attendance.js';
 import { slipHtml, slipsDocument } from './slip.js';
 import { computePayroll, defaultSalaryCfg } from './payroll.js';
-import { runNotifications, runPunchPing } from './notify.js';
+import { runNotifications, runPunchPing, loadDay, dayInfo } from './notify.js';
 
 export default {
   // Cron (wrangler.toml [triggers]): owner push notifications
@@ -47,9 +49,12 @@ function json(body, status = 200) {
 // ── Routing ──
 const ID = '([A-Za-z0-9_-]{1,128})';
 const routes = [
+  ['GET', '^/me$', whoAmI],
   ['GET', '^/biz/list$', listBusinesses],
   ['GET', `^/biz/${ID}/staff$`, listStaff],
   ['POST', `^/biz/${ID}/staff$`, addStaff],
+  ['GET', `^/biz/${ID}/today$`, today],
+  ['GET', `^/biz/${ID}/requests$`, listRequests],
   ['GET', `^/biz/${ID}/attendance/(\\d{4}-\\d{2})$`, monthAttendance],
   ['GET', `^/biz/${ID}/attendance/(\\d{4}-\\d{2}-\\d{2})/${ID}$`, getRecord],
   ['PATCH', `^/biz/${ID}/attendance/(\\d{4}-\\d{2}-\\d{2})/${ID}$`, editSession],
@@ -69,7 +74,7 @@ async function handle(request, env) {
   const path = url.pathname.replace(/\/+$/, '') || '/';
   if (path === '/health') return json({ ok: true });
 
-  await requireApiKey(request, env);
+  const actor = await authorize(request, env);
 
   const matches = routes.filter(([, re]) => re.test(path));
   if (!matches.length) throw notFound('No such endpoint');
@@ -78,8 +83,8 @@ async function handle(request, env) {
 
   const params = route[1].exec(path).slice(1);
   const ctx = {
-    env, url, request,
-    db: createFirestore(env),
+    env, url, request, actor,
+    db: actor.db || createFirestore(env),
     tz: env.TZ_OFFSET || '+05:30',
     body: null,
   };
@@ -87,17 +92,52 @@ async function handle(request, env) {
     ctx.body = await request.json().catch(() => { throw bad('Body must be JSON'); });
     if (!ctx.body || typeof ctx.body !== 'object' || Array.isArray(ctx.body)) throw bad('Body must be a JSON object');
   }
+  if (actor.bot) checkBotRoute(actor, route, path, params);
   if (path.startsWith('/biz/') && params[0]) await requireBusiness(ctx, params[0]);
   return route[2](ctx, ...params);
 }
 
-async function requireApiKey(request, env) {
+// ── Who is calling: the master API key, or a bot key for one business ──
+// Bot key: apb.<bizId>.<secret>. Only its SHA-256 is stored, at
+// businesses/{bizId}/bots/{sha256 hex} {name, active, ...}; the owner makes and
+// switches them off in the app (Settings → AI Assistant Access).
+const BOT_KEY = /^apb\.([A-Za-z0-9_-]{1,128})\.([A-Za-z0-9]{32,64})$/;
+async function authorize(request, env) {
+  const m = /^Bearer (.+)$/.exec(request.headers.get('Authorization') || '');
+  const token = m ? m[1].trim() : '';
+  const b = BOT_KEY.exec(token);
+  if (b) {
+    const db = createFirestore(env);
+    const doc = await db.get(`businesses/${b[1]}/bots/${await sha256Hex(token)}`);
+    if (!doc || doc.data.active !== true) {
+      throw new HttpError(401, 'unauthorized', 'This bot key is unknown or switched off (AttendPro → Settings → AI Assistant Access)');
+    }
+    return { bot: true, bizId: b[1], name: String(doc.data.name || 'bot'), db };
+  }
   if (!env.API_KEY || env.API_KEY.length < 32) {
     throw new HttpError(500, 'not_configured', 'API_KEY secret is missing or shorter than 32 characters');
   }
-  const m = /^Bearer (.+)$/.exec(request.headers.get('Authorization') || '');
-  if (!m || !(await safeEqual(m[1], env.API_KEY))) throw new HttpError(401, 'unauthorized', 'Invalid API key');
+  if (!token || !(await safeEqual(token, env.API_KEY))) throw new HttpError(401, 'unauthorized', 'Invalid API key');
+  return { bot: false };
 }
+
+// A bot reaches only its own business, and can't add staff (that makes a PIN login)
+// or run notifications.
+function checkBotRoute(actor, route, path, params) {
+  const fn = route[2];
+  if (fn === addStaff || fn === notifyRun) throw new HttpError(403, 'forbidden', 'Bot keys cannot do this');
+  if (fn === listBusinesses || fn === whoAmI) return;
+  if (!path.startsWith('/biz/') || params[0] !== actor.bizId) throw new HttpError(403, 'forbidden', 'This bot key is for another business');
+}
+
+async function sha256Hex(s) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+// Who made a change, kept on the record / advance
+const editedBy = (ctx) => (ctx.actor.bot ? { by: 'bot:' + ctx.actor.name } : {});
+const sourceOf = (ctx) => (ctx.actor.bot ? { source: 'bot', bot: ctx.actor.name } : { source: 'api' });
 
 // Constant-time comparison via fixed-length digests
 async function safeEqual(a, b) {
@@ -161,7 +201,19 @@ async function lateStartTime(ctx, bizId, staffId) {
 
 // ── Handlers ──
 
+async function whoAmI(ctx) {
+  if (!ctx.actor.bot) return json({ role: 'admin' });
+  const b = await ctx.db.get(P.biz(ctx.actor.bizId));
+  if (!b) throw notFound('Business not found');
+  return json({ role: 'bot', bot: ctx.actor.name,
+    business: { id: ctx.actor.bizId, name: b.data.name || '', companyCode: b.data.companyCode || '' } });
+}
+
 async function listBusinesses(ctx) {
+  if (ctx.actor.bot) {
+    const b = await ctx.db.get(P.biz(ctx.actor.bizId));
+    return json({ businesses: b ? [{ id: b.id, ...stripSecrets(b.data) }] : [] });
+  }
   const all = await ctx.db.list('businesses');
   return json({ businesses: all.map((b) => ({ id: b.id, ...stripSecrets(b.data) })) });
 }
@@ -239,14 +291,14 @@ async function editSession(ctx, bizId, date, staffId) {
   if (!existing) {
     if (session !== 'new' && session !== 0) throw notFound('No attendance record — use session "new" to create one');
     const staff = await requireStaff(ctx, bizId, staffId);
-    const sess = { ...times, manual: true, source: 'api' };
+    const sess = { ...times, manual: true, ...sourceOf(ctx) };
     const rec = {
       staffId, staffName: staff.name, date,
       inISO: times.inISO, outISO: times.outISO,
       ...rollup([sess]),
       late: isLateAt(inT, startTime),
       manual: true, manualEdit: true,
-      lastApiEdit: { at: new Date().toISOString(), action: 'create' },
+      lastApiEdit: { at: new Date().toISOString(), action: 'create', ...editedBy(ctx) },
       _updatedAt: new Date(),
     };
     await ctx.db.commit([{ set: key, data: rec, ifMissing: true }]);
@@ -263,7 +315,7 @@ async function editSession(ctx, bizId, date, staffId) {
   const oldFirstIn = sessions[0] && sessions[0].inISO;
   let action;
   if (session === 'new') {
-    sessions.push({ ...times, manual: true, source: 'api' });
+    sessions.push({ ...times, manual: true, ...sourceOf(ctx) });
     action = 'add_session';
   } else {
     if (session < 0 || session >= sessions.length) throw notFound(`Session ${session} does not exist`);
@@ -280,7 +332,7 @@ async function editSession(ctx, bizId, date, staffId) {
       throw new HttpError(422, 'would_create_anomaly', `This change would create a ${code.replace(/_/g, ' ')} — not saved`);
     }
   }
-  Object.assign(update, { manualEdit: true, lastApiEdit: { at: new Date().toISOString(), action }, _updatedAt: new Date() });
+  Object.assign(update, { manualEdit: true, lastApiEdit: { at: new Date().toISOString(), action, ...editedBy(ctx) }, _updatedAt: new Date() });
   await ctx.db.commit([{ set: key, data: update, merge: true, ifUpdateTime: existing.updateTime }]);
   const merged = { ...rec, ...update };
   return json({ record: publicRecord(existing.id, merged), flags: detectAnomalies(merged, today) });
@@ -305,7 +357,7 @@ async function deleteSession(ctx, bizId, date, staffId, idxStr) {
     update.late = isLateAt(localHHMM(sessions[0].inISO, ctx.tz), startTime);
   }
   Object.assign(update, {
-    manualEdit: true, lastApiEdit: { at: new Date().toISOString(), action: 'delete_session_' + idx }, _updatedAt: new Date(),
+    manualEdit: true, lastApiEdit: { at: new Date().toISOString(), action: 'delete_session_' + idx, ...editedBy(ctx) }, _updatedAt: new Date(),
   });
   await ctx.db.commit([{ set: key, data: update, merge: true, ifUpdateTime: existing.updateTime }]);
   const merged = { ...rec, ...update };
@@ -470,7 +522,7 @@ async function runAutofix(ctx, M, { dryRun, only }) {
           inTime: x.inTime || '', inISO: x.inISO || '', outTime: x.outTime || '', outISO: x.outISO || '',
           removedAt: new Date().toISOString(),
         }))),
-        lastApiEdit: { at: new Date().toISOString(), action: 'autofix' },
+        lastApiEdit: { at: new Date().toISOString(), action: 'autofix', ...editedBy(ctx) },
         _updatedAt: new Date(),
       };
       try {
@@ -524,6 +576,48 @@ async function monthEnd(ctx, bizId, month) {
   });
 }
 
+// ── Who is in today (or ?date=YYYY-MM-DD): the same rules as the morning alert ──
+async function today(ctx, bizId) {
+  const date = ctx.url.searchParams.get('date') || todayStr(ctx.tz);
+  if (!isValidDate(date)) throw bad('date must be YYYY-MM-DD');
+  const day = await loadDay(ctx.db, bizId, date);
+  const t = (iso) => (iso ? fmt12(localHHMM(iso, ctx.tz)) : '');
+  const staff = day.staff.map((s) => {
+    const d = dayInfo(day, s, ctx.tz);
+    let status;
+    if (d.open) status = 'in';
+    else if (d.sessions.length) status = 'out';
+    else if (day.holiday) status = 'holiday';
+    else if (d.leave) status = 'leave';
+    else if (d.weeklyOff) status = 'weekly_off';
+    else status = 'not_in';
+    const last = d.sessions[d.sessions.length - 1];
+    return {
+      staffId: s.id, name: s.name, status, late: d.late,
+      firstIn: d.first ? t(d.first.inISO) : '', lastOut: status === 'out' ? t(last.outISO) : '',
+      sessions: d.sessions.map((x) => ({ in: t(x.inISO), out: x.outISO ? t(x.outISO) : '' })),
+      workedMins: d.worked, worked: minsToHM(d.worked), shiftStart: fmt12(d.cfg.startTime || '10:00'),
+    };
+  });
+  const counts = {};
+  for (const s of staff) counts[s.status] = (counts[s.status] || 0) + 1;
+  return json({ date, holiday: day.holiday ? (day.holiday.note || day.holiday.name || true) : false, counts, staff });
+}
+
+// Leave / advance requests, newest first (?status=pending|approved|rejected|all, default pending)
+async function listRequests(ctx, bizId) {
+  const status = ctx.url.searchParams.get('status') || 'pending';
+  if (!['pending', 'approved', 'rejected', 'all'].includes(status)) throw bad('status must be pending, approved, rejected or all');
+  const all = await ctx.db.list(`businesses/${bizId}/requests`, status === 'all' ? [] : [['status', '==', status]]);
+  const keep = ['type', 'staffId', 'staffName', 'status', 'leaveType', 'from', 'to', 'timeFrom', 'timeTo', 'amount', 'reason', 'ts'];
+  const requests = all.map((d) => {
+    const o = { id: d.id };
+    for (const k of keep) if (d.data[k] !== undefined) o[k] = d.data[k];
+    return o;
+  }).sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 100);
+  return json({ status, requests });
+}
+
 async function giveAdvance(ctx, bizId) {
   const { staffId, amount, note } = ctx.body;
   const date = ctx.body.date || todayStr(ctx.tz);
@@ -548,11 +642,11 @@ async function giveAdvance(ctx, bizId) {
       await ctx.db.commit([
         { set: `${P.advances(bizId)}/${advId}`, ifMissing: true,
           data: { staffId, staffName: staff.name, amount, date, note: note || '', recovered: false,
-            countedInLedger: true, source: 'api', ts: Date.now(), _createdAt: new Date() } },
+            countedInLedger: true, ...sourceOf(ctx), ts: Date.now(), _createdAt: new Date() } },
         ledgerWrite,
         { set: `${P.advLedgerLog(bizId)}/${logId}`, ifMissing: true,
           data: { type: 'given', staffId, staffName: staff.name, amount, date, note: note || '',
-            balanceBefore: prev, balanceAfter: prev + amount, ts: Date.now(), source: 'api', _createdAt: new Date() } },
+            balanceBefore: prev, balanceAfter: prev + amount, ts: Date.now(), ...sourceOf(ctx), _createdAt: new Date() } },
       ]);
       return json({ advance: { id: advId, staffId, amount, date, note: note || '' },
         ledger: { balanceBefore: prev, balanceAfter: prev + amount } }, 201);

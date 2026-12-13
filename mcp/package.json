@@ -1,0 +1,23 @@
+{
+  "name": "attendpro-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MCP server for AttendPro: who's in, attendance, punch fixes, payroll, salary slips and advances from an AI agent (e.g. Hermes)",
+  "type": "module",
+  "main": "server.js",
+  "bin": {
+    "attendpro-mcp": "server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/util.test.mjs",
+    "test:e2e": "npx -y firebase-tools@15 emulators:exec --only firestore --project demo-attendpro \"node --test test/e2e.test.mjs\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "zod": "3.25.76"
+  }
+}
