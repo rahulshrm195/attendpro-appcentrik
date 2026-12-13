@@ -21,6 +21,10 @@ const db = createFirestore(env);
 const B = 'businesses/B1';
 const BOT = 'apb.B1.' + 'Q7'.repeat(20);
 const OFF = 'apb.B1.' + 'Z9'.repeat(20);
+// The bot login (email + password) the app makes in Settings → AI Assistant Access
+const LOGIN = { ATTENDPRO_EMAIL: 'attendpro-q7z9k2@bots.attendpro.appcentrik.in', ATTENDPRO_PASSWORD: 'Pw' + 'k4'.repeat(10) };
+const LOGIN_OFF = { ATTENDPRO_EMAIL: 'old-z9z9z9@bots.attendpro.appcentrik.in', ATTENDPRO_PASSWORD: 'Off' + 'z9'.repeat(10) };
+const creds = (c) => (typeof c === 'string' ? { ATTENDPRO_KEY: c } : c);
 const slipDir = mkdtempSync(join(tmpdir(), 'ap-slips-'));
 const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
   .map((x) => x.toString(16).padStart(2, '0')).join('');
@@ -37,11 +41,11 @@ const rec = (sid, name, date, sessions) => ({
 
 let http, client, apiUrl;
 
-async function mcp(key) {
+async function mcp(auth) {
   const c = new Client({ name: 'test', version: '1' });
   await c.connect(new StdioClientTransport({
     command: process.execPath, args: [new URL('../server.js', import.meta.url).pathname],
-    env: { ...process.env, ATTENDPRO_API: apiUrl, ATTENDPRO_KEY: key, ATTENDPRO_SLIP_DIR: slipDir },
+    env: { ...process.env, ATTENDPRO_API: apiUrl, ...creds(auth), ATTENDPRO_SLIP_DIR: slipDir },
   }));
   return c;
 }
@@ -68,6 +72,10 @@ before(async () => {
     { set: `${B}/requests/R1`, data: { type: 'advance', staffId: 'S2', staffName: 'Mukesh Varma', amount: 1500, reason: 'fees', status: 'pending', ts: 1 } },
     { set: `${B}/bots/${await sha(BOT)}`, data: { name: 'hermes', active: true } },
     { set: `${B}/bots/${await sha(OFF)}`, data: { name: 'old', active: false } },
+    { set: `bot_logins/${await sha(LOGIN.ATTENDPRO_EMAIL)}`, data: { biz: 'B1' } },
+    { set: `${B}/bots/${await sha(LOGIN.ATTENDPRO_EMAIL + '\n' + LOGIN.ATTENDPRO_PASSWORD)}`, data: { name: 'attendpro', email: LOGIN.ATTENDPRO_EMAIL, active: true } },
+    { set: `bot_logins/${await sha(LOGIN_OFF.ATTENDPRO_EMAIL)}`, data: { biz: 'B1' } },
+    { set: `${B}/bots/${await sha(LOGIN_OFF.ATTENDPRO_EMAIL + '\n' + LOGIN_OFF.ATTENDPRO_PASSWORD)}`, data: { name: 'old', email: LOGIN_OFF.ATTENDPRO_EMAIL, active: false } },
   ]);
   http = createServer(async (req, res) => {
     const chunks = [];
@@ -80,7 +88,7 @@ before(async () => {
   }).listen(0);
   await new Promise((r) => http.once('listening', r));
   apiUrl = 'http://127.0.0.1:' + http.address().port;
-  client = await mcp(BOT);
+  client = await mcp(LOGIN);
 });
 after(async () => { await client.close(); http.closeAllConnections(); http.close(); });
 
@@ -90,11 +98,20 @@ test('lists the tools', async () => {
     'give_advance', 'list_staff', 'payroll', 'remove_session', 'requests', 'salary_slip', 'today']);
 });
 
-test('switched-off key: tools explain the access problem', async () => {
-  const c = await mcp(OFF);
+test('switched-off login or key: tools explain the access problem', async () => {
+  for (const auth of [LOGIN_OFF, OFF, { ...LOGIN, ATTENDPRO_PASSWORD: 'wrong-password' }]) {
+    const c = await mcp(auth);
+    const r = await call('list_staff', {}, c);
+    assert.equal(r.error, true);
+    assert.match(r.text, /^Access problem: .*(switched off|wrong)/);
+    await c.close();
+  }
+});
+
+test('an older bot key still works', async () => {
+  const c = await mcp(BOT);
   const r = await call('list_staff', {}, c);
-  assert.equal(r.error, true);
-  assert.match(r.text, /^Access problem: .*switched off/);
+  assert.equal(r.error, false, r.text);
   await c.close();
 });
 
@@ -122,7 +139,7 @@ test('auto-fix preview, then apply', async () => {
   assert.match(done.text, /fixed 1 day/);
   const saved = (await db.get(`${B}/attendance/S2_2026-11-08`)).data;
   assert.equal(saved.sessions.length, 2);
-  assert.equal(saved.lastApiEdit.by, 'bot:hermes');
+  assert.equal(saved.lastApiEdit.by, 'bot:attendpro');
 });
 
 test('fix a missing punch-out with a 12-hour time; overlap refused', async () => {
@@ -182,14 +199,18 @@ test('unknown staff name lists the staff', async () => {
   assert.match(r.text, /No staff member called "Zed"\. Staff: Kashish Sharma, Mukesh Varma\./);
 });
 
-test('--check prints the shop for a bot key and refuses others', async () => {
+test('--check prints the shop for a bot login (or key) and refuses others', async () => {
   const { execFile } = await import('node:child_process');
-  const run = (key) => new Promise((resolve) => {
+  const run = (auth) => new Promise((resolve) => {
     execFile(process.execPath, [new URL('../server.js', import.meta.url).pathname, '--check'],
-      { env: { ...process.env, ATTENDPRO_API: apiUrl, ATTENDPRO_KEY: key }, encoding: 'utf8' },
+      { env: { ...process.env, ATTENDPRO_API: apiUrl, ...creds(auth) }, encoding: 'utf8' },
       (err, out) => resolve({ code: err ? err.code : 0, out }));
   });
+  assert.deepEqual(await run(LOGIN), { code: 0, out: 'Bot "attendpro" can use AttendPro for SR Shoes (SRS).\n' });
   assert.deepEqual(await run(BOT), { code: 0, out: 'Bot "hermes" can use AttendPro for SR Shoes (SRS).\n' });
+  const wrong = await run({ ...LOGIN, ATTENDPRO_PASSWORD: 'nope' });
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.out, /email or password is wrong/);
   const off = await run(OFF);
   assert.equal(off.code, 1);
   assert.match(off.out, /switched off/);

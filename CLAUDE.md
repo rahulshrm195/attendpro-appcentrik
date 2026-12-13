@@ -26,17 +26,20 @@
   sent within seconds), `worker/src/webpush.js` (VAPID + encryption).
   App side: Settings → Notifications (`renderOwnerPush`, `enableOwnerPush`).
   Tests: `cd worker && npm test` (Firestore emulator).
-  Bot keys (`apb.<bizId>.<secret>`, SHA-256 stored at `businesses/{biz}/bots/{hash}`)
-  reach only their own business, can't add staff or run notifications; edits carry
-  `lastApiEdit.by: "bot:<name>"`. Made in Settings → AI Assistant Access (`renderBots`,
-  `createBotKey`, `toggleBotKey`, `deleteBotKey`).
-- `mcp/` — AttendPro MCP server for Hermes (v1.31.0), like the orders and LathePro ones:
+  Bot logins (email `<name>-<6>@bots.attendpro.appcentrik.in` + password, like the
+  LathePro and orders bots; sent as HTTP Basic) are stored as
+  `bot_logins/{sha256(email)}` `{biz}` + `businesses/{biz}/bots/{sha256(email+"\n"+password)}`
+  `{name, email, kind:'login', active}`. Older bot keys (`apb.<bizId>.<secret>`, SHA-256 at
+  `businesses/{biz}/bots/{hash}`) still work. Both reach only their own business, can't add
+  staff or run notifications; edits carry `lastApiEdit.by: "bot:<name>"`. Made in
+  Settings → AI Assistant Access (`renderBots`, `createBotLogin`, `toggleBotKey`, `deleteBotKey`).
+- `mcp/` — AttendPro MCP server for Hermes (v1.32.0), like the orders and LathePro ones:
   Node 20+, `@modelcontextprotocol/sdk`, `zod`; `server.js` (tools: today, list_staff,
   attendance, day_record, fix_punch, remove_session, autofix_double_taps, payroll,
-  salary_slip, give_advance, requests), `lib/api.js` (calls the Worker with the bot key),
+  salary_slip, give_advance, requests), `lib/api.js` (calls the Worker with the bot login, `ATTENDPRO_EMAIL` / `ATTENDPRO_PASSWORD`),
   `lib/util.js` (staff by name, "9:30 pm" times), `setup.sh` (installs into Hermes on the
   Mac), `create-bot.sh` (makes a separate Hermes bot `attendpro`: profile, `SOUL.md`,
-  bot key, Telegram, monthly jobs on the 28th and 1st, background service), `README.md`. Tests: `npm test`, `npm run test:e2e` (server → Worker → emulator).
+  bot login, optional Telegram + monthly jobs on the 28th and 1st, gateway), `README.md`. Tests: `npm test`, `npm run test:e2e` (server → Worker → emulator).
   It has no pay maths of its own: payroll comes from the Worker.
 
 ## Pending requests (do in the next update, then remove from here)

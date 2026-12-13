@@ -134,10 +134,13 @@ one person, use the single-staff payroll call shown at the end of the report.
 ## Endpoints
 
 Every request except `/health` needs `Authorization: Bearer <API_KEY>`, or a
-**bot key** (`apb.…`, made in the app: Settings → AI Assistant Access). A bot key
-only reaches its own business (`/biz/list` shows just that one) and can't add
-staff or call `/notify/run`; switching it off in the app stops it at once. It is
-what the MCP server in [`../mcp`](../mcp) uses.
+**bot login**: `Authorization: Basic <base64 email:password>`, made in the app
+(Settings → AI Assistant Access → Create Bot Login). Older **bot keys**
+(`Bearer apb.…`) still work. A bot login or key only reaches its own business
+(`/biz/list` shows just that one) and can't add staff or call `/notify/run`;
+deactivating it in the app stops it at once. The bot login is what the MCP server in
+[`../mcp`](../mcp) uses. Storage: `bot_logins/{sha256(email)}` `{biz}` and
+`businesses/{biz}/bots/{sha256(email + "\n" + password)}` `{name, email, active}`.
 Errors come back as `{"error": {"code", "message"}}`. Responses never include
 passwords, PINs or selfie images.
 

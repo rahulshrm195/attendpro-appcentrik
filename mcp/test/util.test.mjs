@@ -28,10 +28,19 @@ test('staff lookup by name, first name, part; ambiguous and unknown names explai
   assert.throws(() => findStaff(list, 'Zed'), /No staff member called "Zed"/);
 });
 
-test('config: business from the bot key; clear message without one', () => {
+test('config: bot login (email + password); clear messages when half or none is set', () => {
+  const c = config({ ATTENDPRO_EMAIL: ' Hermes-ab12cd@Bots.AttendPro.AppCentrik.in ', ATTENDPRO_PASSWORD: 'p:ss word' });
+  assert.equal(c.email, 'hermes-ab12cd@bots.attendpro.appcentrik.in');
+  assert.equal(c.biz, null);
+  assert.equal(Buffer.from(c.auth.replace('Basic ', ''), 'base64').toString(), 'hermes-ab12cd@bots.attendpro.appcentrik.in:p:ss word');
+  assert.throws(() => config({ ATTENDPRO_EMAIL: 'a@b.c' }), /must both be set/);
+  assert.throws(() => config({ ATTENDPRO_PASSWORD: 'x' }), /must both be set/);
+  assert.throws(() => config({}), /Make a bot login in AttendPro → Settings → AI Assistant Access/);
+});
+
+test('config: older bot keys still work', () => {
   const key = 'apb.B1.' + 'x'.repeat(40);
-  assert.deepEqual(config({ ATTENDPRO_KEY: key }), { api: 'https://attendpro-api.rahulshrm195.workers.dev', key, biz: 'B1' });
-  assert.throws(() => config({}), /Settings → AI Assistant Access/);
+  assert.deepEqual(config({ ATTENDPRO_KEY: key }), { api: 'https://attendpro-api.rahulshrm195.workers.dev', auth: 'Bearer ' + key, biz: 'B1' });
   assert.throws(() => config({ ATTENDPRO_KEY: 'master-key-without-biz' }), /starts with "apb\."/);
 });
 

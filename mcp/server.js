@@ -227,11 +227,11 @@ server.registerTool('requests', {
   })), `${r.requests.length} ${status} request(s):`);
 }));
 
-// `node server.js --check` → checks the key and prints which shop it is for (used by setup.sh)
+// `node server.js --check` → checks the bot login (or key) and prints which shop it is for (used by setup.sh)
 if (process.argv.includes('--check')) {
   try {
     const me = await api().me();
-    if (me.role !== 'bot') throw new AccessError('This is the master API key. Use a bot key from AttendPro → Settings → AI Assistant Access.');
+    if (me.role !== 'bot') throw new AccessError('This is the master API key. Use a bot login from AttendPro → Settings → AI Assistant Access.');
     console.log(`Bot "${me.bot}" can use AttendPro for ${me.business.name}${me.business.companyCode ? ' (' + me.business.companyCode + ')' : ''}.`);
     process.exit(0);
   } catch (e) {
