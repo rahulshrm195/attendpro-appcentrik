@@ -249,7 +249,7 @@ export function punchMessages(events, tz) {
 
 // ── Today's data ──
 
-async function loadDay(db, bizId, date) {
+export async function loadDay(db, bizId, date) {
   const [staff, cfgs, recs, marks] = await Promise.all([
     db.list(P.staff(bizId)),
     db.list(P.salaries(bizId)),
@@ -277,7 +277,7 @@ function t12(iso, tz) {
   return (h % 12 || 12) + ':' + pad(m) + (h >= 12 ? 'pm' : 'am');
 }
 
-function dayInfo(day, s, tz) {
+export function dayInfo(day, s, tz) {
   const cfg = { ...defaultSalaryCfg(), ...(day.cfgMap[s.id] || {}) };
   const rec = day.recMap[s.id];
   const sessions = rec && Array.isArray(rec.sessions) ? rec.sessions.filter((x) => x.inISO) : [];

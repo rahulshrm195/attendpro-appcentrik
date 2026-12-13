@@ -379,3 +379,73 @@ test('month end: preview, then apply', async () => {
   assert.equal(typeof r.body.payroll.total.net, 'number');
   assert.equal(r.body.business, 'SR Shoes');
 });
+
+// ── Bot keys (Settings → AI Assistant Access) ──
+const BOT = 'apb.B1.' + 'a1'.repeat(20);
+const BOT_OFF = 'apb.B1.' + 'b2'.repeat(20);
+const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
+  .map((x) => x.toString(16).padStart(2, '0')).join('');
+
+test('bot keys: own business only, switched-off keys refused, no staff adding', async () => {
+  await db.commit([
+    { set: `${B}/bots/${await sha(BOT)}`, data: { name: 'hermes', active: true } },
+    { set: `${B}/bots/${await sha(BOT_OFF)}`, data: { name: 'old', active: false } },
+  ]);
+  const me = await call('GET', '/me', null, BOT);
+  assert.equal(me.status, 200);
+  assert.deepEqual(me.body, { role: 'bot', bot: 'hermes', business: { id: 'B1', name: 'SR Shoes', companyCode: 'SRS' } });
+  assert.deepEqual((await call('GET', '/me')).body, { role: 'admin' });
+  assert.equal((await call('GET', '/me', null, BOT_OFF)).status, 401);
+  assert.equal((await call('GET', '/me', null, 'apb.B1.' + 'c3'.repeat(20))).status, 401);
+  // a key for B1 relabelled as B2 has a different hash → unknown
+  assert.equal((await call('GET', '/biz/B2/staff', null, BOT.replace('B1', 'B2'))).status, 401);
+  assert.equal((await call('GET', '/biz/B2/staff', null, BOT)).status, 403);
+  const list = await call('GET', '/biz/list', null, BOT);
+  assert.deepEqual(list.body.businesses.map((b) => b.id), ['B1']);
+  assert.equal(list.body.businesses[0].ownerPass, undefined);
+  assert.equal((await call('GET', '/biz/B1/staff', null, BOT)).status, 200);
+  assert.equal((await call('POST', '/biz/B1/staff', { name: 'X', username: 'xx', pin: '1234' }, BOT)).status, 403);
+  assert.equal((await call('POST', '/notify/run', {}, BOT)).status, 403);
+});
+
+test('bot edits and advances are marked with the bot name', async () => {
+  const r = await call('PATCH', '/biz/B1/attendance/2026-06-03/S2', { session: 'new', in: '10:00', out: '18:00' }, BOT);
+  assert.equal(r.status, 201);
+  const saved = await db.get(`${B}/attendance/S2_2026-06-03`);
+  assert.deepEqual(saved.data.lastApiEdit.by, 'bot:hermes');
+  assert.equal(saved.data.sessions[0].source, 'bot');
+  const a = await call('POST', '/biz/B1/advance', { staffId: 'S2', amount: 500, date: '2026-06-03' }, BOT);
+  assert.equal(a.status, 201);
+  const adv = await db.get(`${B}/advances/${a.body.advance.id}`);
+  assert.equal(adv.data.bot, 'hermes');
+  assert.equal(adv.data.source, 'bot');
+});
+
+test('today: in, out, not in, leave, weekly off', async () => {
+  const d = '2026-09-07'; // Monday; S1 has leave
+  await db.commit([{ set: `${B}/attendance/S2_${d}`, data: rec('S2', d, [sess(d, '10:20', '13:00'), sess(d, '14:00', null)]) }]);
+  const r = await call('GET', `/biz/B1/today?date=${d}`, null, BOT);
+  assert.equal(r.status, 200);
+  const by = Object.fromEntries(r.body.staff.map((s) => [s.name, s]));
+  assert.equal(by.Amit.status, 'in');
+  assert.equal(by.Amit.late, true);
+  assert.equal(by.Amit.firstIn, '10:20 AM');
+  assert.deepEqual(by.Amit.sessions, [{ in: '10:20 AM', out: '1:00 PM' }, { in: '2:00 PM', out: '' }]);
+  assert.equal(by.Ravi.status, 'leave');
+  const sun = await call('GET', '/biz/B1/today?date=2026-09-13');
+  assert.equal(Object.fromEntries(sun.body.staff.map((s) => [s.name, s.status])).Ravi, 'weekly_off');
+  const out = await call('GET', '/biz/B1/today?date=2026-09-01');
+  assert.equal(out.body.staff.find((s) => s.name === 'Ravi').lastOut, '7:15 PM');
+  assert.equal((await call('GET', '/biz/B1/today?date=2026-13-01')).status, 400);
+});
+
+test('requests: pending by default', async () => {
+  await db.commit([
+    { set: `${B}/requests/R1`, data: { type: 'advance', staffId: 'S1', staffName: 'Ravi', amount: 2000, reason: 'rent', status: 'pending', ts: 2 } },
+    { set: `${B}/requests/R2`, data: { type: 'leave', staffId: 'S2', staffName: 'Amit', leaveType: 'full', from: '2026-09-20', to: '2026-09-20', status: 'approved', ts: 1 } },
+  ]);
+  const r = await call('GET', '/biz/B1/requests', null, BOT);
+  assert.deepEqual(r.body.requests.map((x) => x.id), ['R1']);
+  assert.equal((await call('GET', '/biz/B1/requests?status=all')).body.requests.length, 2);
+  assert.equal((await call('GET', '/biz/B1/requests?status=nope')).status, 400);
+});
