@@ -25,7 +25,35 @@ The bot **can't** add or delete staff, approve requests, record salary payments 
 salary settings; the owner does those in the app. Staff can be named loosely ("mukesh",
 "Kashish"); the server asks for the full name when two people match.
 
-## Setup (once)
+## A separate AttendPro bot on Telegram (recommended)
+
+One command makes a Hermes bot just for AttendPro, separate from your other bots (its own
+memory, chats and Telegram bot), with payroll instructions and two monthly reports:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rahulshrm195/attendpro-appcentrik/main/mcp/create-bot.sh | bash
+```
+
+Have ready: a bot key from AttendPro → Settings → AI Assistant Access, a new Telegram bot
+token from @BotFather, and your Telegram user ID from @userinfobot. The script:
+
+1. Creates the Hermes bot `attendpro` (`hermes profile create`; it uses the same AI model and
+   keys as your main Hermes) and sets its time zone to India.
+2. Gives it [`SOUL.md`](SOUL.md): get every number from the tools, ask before any change,
+   never invent punch times, the month-end routine.
+3. Connects the AttendPro tools (runs `setup.sh` for this bot).
+4. Connects its Telegram bot, for your user ID only (checked with Telegram first).
+5. Adds two jobs that report to you on Telegram and change nothing:
+   - **28th, 7:00 PM**: punches to fix before month end (and what auto-fix would clean up).
+   - **1st, 10:00 AM**: last month's payroll table and total, open problems, pending requests.
+6. Starts it as a background service (`attendpro gateway install`).
+
+Safe to run again: it keeps what is set up and fills in what is missing. `BOT_NAME=payroll`
+in front of `bash` picks another name. Afterwards: `attendpro chat` on the Mac,
+`attendpro cron list` for the jobs, `attendpro model` to change its AI model.
+
+## Setup in an existing Hermes bot
+
 
 **1. Make a bot key.** In AttendPro → **Settings → AI Assistant Access**: name `hermes`,
 press **Create bot key** and copy the key (it starts with `apb.` and isn't shown again).
