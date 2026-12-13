@@ -35,7 +35,8 @@
   attendance, day_record, fix_punch, remove_session, autofix_double_taps, payroll,
   salary_slip, give_advance, requests), `lib/api.js` (calls the Worker with the bot key),
   `lib/util.js` (staff by name, "9:30 pm" times), `setup.sh` (installs into Hermes on the
-  Mac), `README.md`. Tests: `npm test`, `npm run test:e2e` (server → Worker → emulator).
+  Mac), `create-bot.sh` (makes a separate Hermes bot `attendpro`: profile, `SOUL.md`,
+  bot key, Telegram, monthly jobs on the 28th and 1st, background service), `README.md`. Tests: `npm test`, `npm run test:e2e` (server → Worker → emulator).
   It has no pay maths of its own: payroll comes from the Worker.
 
 ## Pending requests (do in the next update, then remove from here)
