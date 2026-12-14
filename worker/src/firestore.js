@@ -74,7 +74,7 @@ export function createFirestore(env) {
 
     /**
      * Atomic batch. Each write is one of:
-     *   {set: path, data, merge?, ifUpdateTime?, ifMissing?}
+     *   {set: path, data, merge?, remove?: [fields to delete], ifUpdateTime?, ifMissing?}
      *   {delete: path}
      * Fails as a whole (FAILED_PRECONDITION) if a precondition does not hold.
      */
@@ -82,8 +82,8 @@ export function createFirestore(env) {
       const body = {
         writes: writes.map((w) => {
           if (w.delete) return { delete: name(w.delete) };
-          const out = { update: { name: name(w.set), fields: toFields(w.data) } };
-          if (w.merge) out.updateMask = { fieldPaths: Object.keys(w.data).map(quoteField) };
+          const out = { update: { name: name(w.set), fields: toFields(w.data || {}) } };
+          if (w.merge || w.remove) out.updateMask = { fieldPaths: [...Object.keys(w.data || {}), ...(w.remove || [])].map(quoteField) };
           if (w.ifUpdateTime) out.currentDocument = { updateTime: w.ifUpdateTime };
           else if (w.ifMissing) out.currentDocument = { exists: false };
           return out;

@@ -145,6 +145,16 @@ No API key; the browser calls them directly (CORS). All are `POST` with a JSON b
 | `/auth/superadmin` | `{password}` | super admin login |
 | `/auth/verify-pin` | `{staffId, pin}` + kiosk/owner session | is this staff PIN right |
 | `/auth/kiosk-exit` | `{pin}` + kiosk session | is the kiosk PIN right |
+| `/auth/register` | `{name, location?, punchInTime?, username, password, companyCode}` | a new shop + owner login |
+| `/auth/set-password` | `{current, password}` + owner session | change the owner password |
+| `/auth/set-kiosk-pin` | `{pin}` (4–6 digits) + owner session | set the kiosk PIN |
+| `/auth/set-staff-pin` | `{staffId, pin}` + owner session | set a staff PIN |
+
+Passwords and PINs are stored only as PBKDF2 hashes in documents no phone can read:
+`businesses/{biz}/private/secrets` `{ownerPass, kioskPin, kioskPinLength}`,
+`businesses/{biz}/staff_secrets/{sid}` `{pin}`, `meta_private/superadmin` `{password}`.
+The cron runs `migrateSecrets()` every 5 minutes: any plain text left (e.g. written by an old
+app version) is hashed and the plain-text field deleted.
 
 A login answers `{role, token, session, business?, staffId?}`: `token` is a Firebase custom
 token (claims `role`, `biz`, `sid`) for `signInWithCustomToken`; `session` (`aps.…`)
