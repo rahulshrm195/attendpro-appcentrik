@@ -68,14 +68,16 @@
      `/auth/company`; signed-out devices show the login screen without database reads.
      Old-style sessions sign in once more (owner agreed). Each signed-in device writes
      `businesses/{biz}/devices/{id}`; super admin shows them per shop.
-     Still plain text in step 2 (fix in step 3): owner password change, staff PIN change,
-     kiosk PIN save, new-business setup (`completeSetup` writes the business doc while
-     signed out — step 4 needs an API route for it).
-  3. Move passwords/PINs to hashes in `businesses/{biz}/private/secrets` and
-     `staff_secrets/{sid}` (+ `meta_private/superadmin`), delete the plain text; password /
-     PIN changes go through the API.
+  3. ✅ v1.35.0: passwords/PINs only as PBKDF2 hashes in `businesses/{biz}/private/secrets`
+     {ownerPass, kioskPin}, `staff_secrets/{sid}` {pin}, `meta_private/superadmin`; the cron's
+     `migrateSecrets` hashed all 42 old ones and removed the plain text (checked 2026-12-14: 0 left).
+     The app changes them via `/auth/set-password`, `/auth/set-kiosk-pin`, `/auth/set-staff-pin`;
+     new shops via `/auth/register`; `scrubSavedSecrets()` clears old phone caches.
+     Until step 4 the hashes are still readable (4-digit PINs crackable) — step 4 closes that.
   4. Lock the rules by `request.auth.token.biz` / `role` / `sid`; test with the emulator;
      the Oct 10 2026 ruleset stays in the console history for a one-click rollback.
+     Wait until super admin shows every shop's devices signed in since the update. Rules: private/
+     secrets, staff_secrets, auth_limits, meta_private closed to phones; staff_bank owner-only.
 - Easier AM/PM reading in time lists (e.g. "9:13 pm" vs "9:13 am").
 - Optional: advances report per staff per month.
 - SR Shoes sent a second email about an issue — owner will forward it.
