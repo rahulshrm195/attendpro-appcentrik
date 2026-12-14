@@ -1,0 +1,347 @@
+// AttendPro logins, checked by the API instead of on the phone (security fix, step 1).
+//
+// Every route here answers the app in the browser (CORS) and needs no API key:
+//   POST /auth/company     {companyCode}                       → the shop's public details
+//   POST /auth/owner       {username, password, bizId?}        → owner login
+//   POST /auth/staff       {companyCode|bizId, username, pin}  → staff login
+//   POST /auth/kiosk       {companyCode, pin}                  → shop kiosk login
+//   POST /auth/superadmin  {password}                          → super admin login
+//   POST /auth/verify-pin  {staffId, pin}   (kiosk/owner session) → a staff PIN is right
+//   POST /auth/kiosk-exit  {pin}            (kiosk session)       → the kiosk PIN is right
+// A login answers {token, session, role, ...}:
+//   token   — a Firebase custom token: the app signs in to Firebase with it, and the
+//             database rules (step 4) let it reach only its own shop, per role.
+//   session — "aps.<payload>.<hmac>", 12 hours, for the API's own checks (verify-pin …).
+// Passwords and PINs: read from businesses/{biz}/private/secrets and
+// businesses/{biz}/staff_secrets/{sid} (hashed, step 3) when there, else from the old
+// plain-text fields. Wrong guesses are limited per account (auth_limits/{hash}).
+
+import { createFirestore } from './firestore.js';
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Max-Age': '86400',
+};
+const MAX_FAILS = 10;               // wrong tries per account …
+const LOCK_SECS = 15 * 60;          // … then wait this long
+const SESSION_SECS = 12 * 3600;
+const TOKEN_AUD = 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit';
+
+export class AuthError extends Error {
+  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+}
+const reply = (body, status = 200) => new Response(JSON.stringify(body), {
+  status, headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+});
+const wrong = (what) => new AuthError(401, 'wrong_login', what);
+
+export async function handleAuth(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+  try {
+    if (request.method !== 'POST') throw new AuthError(405, 'method_not_allowed', 'POST only');
+    const path = new URL(request.url).pathname.replace(/\/+$/, '');
+    const fn = ROUTES[path];
+    if (!fn) throw new AuthError(404, 'not_found', 'No such endpoint');
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AuthError(400, 'bad_request', 'Body must be a JSON object');
+    const ctx = { env, request, body, db: createFirestore(env) };
+    return reply(await fn(ctx));
+  } catch (e) {
+    if (e instanceof AuthError) return reply({ error: { code: e.code, message: e.message } }, e.status);
+    console.error('auth', e);
+    return reply({ error: { code: 'internal', message: 'Internal error' } }, 500);
+  }
+}
+
+const ROUTES = {
+  '/auth/company': company,
+  '/auth/owner': ownerLogin,
+  '/auth/staff': staffLogin,
+  '/auth/kiosk': kioskLogin,
+  '/auth/superadmin': superadminLogin,
+  '/auth/verify-pin': verifyPin,
+  '/auth/kiosk-exit': kioskExit,
+};
+
+// ── Routes ──
+
+async function company(ctx) {
+  const b = await bizByCode(ctx, str(ctx.body.companyCode, 'companyCode'));
+  if (!b) throw new AuthError(404, 'not_found', 'Company code not found — check with your employer');
+  return { business: publicBiz(b) };
+}
+
+async function ownerLogin(ctx) {
+  const username = str(ctx.body.username, 'username').toLowerCase();
+  const password = str(ctx.body.password, 'password', false);
+  const key = 'owner:' + username;
+  await checkLimit(ctx, key);
+  let list;
+  if (ctx.body.bizId != null) {
+    const b = await ctx.db.get(`businesses/${id(ctx.body.bizId)}`);
+    list = b ? [b] : [];
+  } else {
+    list = await ctx.db.list('businesses'); // a handful of shops: compare without case below
+  }
+  for (const b of list) {
+    if (String(b.data.ownerUser || '').toLowerCase() !== username) continue;
+    const secrets = await privateSecrets(ctx, b.id);
+    if (await secretMatches(password, secrets.ownerPass, b.data.ownerPass)) {
+      notArchived(b);
+      await clearLimit(ctx, key);
+      return grant(ctx, { role: 'owner', biz: b.id }, { business: publicBiz(b) });
+    }
+  }
+  await fail(ctx, key);
+  throw wrong('Username or password incorrect');
+}
+
+async function staffLogin(ctx) {
+  const username = str(ctx.body.username, 'username').toLowerCase();
+  const pin = str(ctx.body.pin, 'pin', false);
+  const b = ctx.body.bizId != null ? await ctx.db.get(`businesses/${id(ctx.body.bizId)}`)
+    : await bizByCode(ctx, str(ctx.body.companyCode, 'companyCode'));
+  if (!b) throw new AuthError(404, 'not_found', 'Company code not found — check with your employer');
+  notArchived(b);
+  const key = `staff:${b.id}:${username}`;
+  await checkLimit(ctx, key);
+  const staff = (await ctx.db.list(`businesses/${b.id}/staff`))
+    .find((s) => String(s.data.username || '').toLowerCase() === username && s.data.active);
+  if (staff && await staffPinMatches(ctx, b.id, staff, pin)) {
+    await clearLimit(ctx, key);
+    return grant(ctx, { role: 'staff', biz: b.id, sid: staff.id }, { business: publicBiz(b), staffId: staff.id });
+  }
+  await fail(ctx, key);
+  throw wrong(staff ? 'Wrong PIN' : 'Username not found');
+}
+
+async function kioskLogin(ctx) {
+  const b = await bizByCode(ctx, str(ctx.body.companyCode, 'companyCode'));
+  if (!b) throw new AuthError(404, 'not_found', 'Company code not found');
+  notArchived(b);
+  const pin = str(ctx.body.pin, 'pin', false);
+  const key = 'kiosk:' + b.id;
+  await checkLimit(ctx, key);
+  const secrets = await privateSecrets(ctx, b.id);
+  if (!secrets.kioskPin && !b.data.kioskPin) throw new AuthError(409, 'not_set', 'Kiosk PIN not set — ask the owner to set it in Settings');
+  if (await secretMatches(pin, secrets.kioskPin, b.data.kioskPin)) {
+    await clearLimit(ctx, key);
+    return grant(ctx, { role: 'kiosk', biz: b.id }, { business: publicBiz(b) });
+  }
+  await fail(ctx, key);
+  throw wrong('Wrong Kiosk PIN');
+}
+
+async function superadminLogin(ctx) {
+  const password = str(ctx.body.password, 'password', false);
+  const key = 'superadmin';
+  await checkLimit(ctx, key);
+  const cfg = await ctx.db.get('meta/superadmin_config');
+  const sec = await ctx.db.get('meta_private/superadmin');
+  if (!cfg && !sec) throw new AuthError(409, 'not_set', 'Super admin not configured');
+  if (await secretMatches(password, sec && sec.data.password, cfg && cfg.data.password)) {
+    await clearLimit(ctx, key);
+    return grant(ctx, { role: 'superadmin' }, {});
+  }
+  await fail(ctx, key);
+  throw wrong('Wrong password');
+}
+
+// The kiosk (or the owner's phone) checks a staff member's PIN before a punch / leave form
+async function verifyPin(ctx) {
+  const s = await sessionFrom(ctx, ['kiosk', 'owner']);
+  const sid = id(ctx.body.staffId);
+  const pin = str(ctx.body.pin, 'pin', false);
+  const key = `pin:${s.biz}:${sid}`;
+  await checkLimit(ctx, key);
+  const staff = await ctx.db.get(`businesses/${s.biz}/staff/${sid}`);
+  if (staff && staff.data.active !== false && await staffPinMatches(ctx, s.biz, staff, pin)) {
+    await clearLimit(ctx, key);
+    return { ok: true };
+  }
+  await fail(ctx, key);
+  throw wrong('Wrong PIN. Try again.');
+}
+
+// Leaving kiosk mode needs the kiosk PIN
+async function kioskExit(ctx) {
+  const s = await sessionFrom(ctx, ['kiosk']);
+  const pin = str(ctx.body.pin, 'pin', false);
+  const key = 'kiosk:' + s.biz;
+  await checkLimit(ctx, key);
+  const b = await ctx.db.get(`businesses/${s.biz}`);
+  const secrets = await privateSecrets(ctx, s.biz);
+  if (b && await secretMatches(pin, secrets.kioskPin, b.data.kioskPin)) {
+    await clearLimit(ctx, key);
+    return { ok: true };
+  }
+  await fail(ctx, key);
+  throw wrong('Wrong PIN');
+}
+
+// ── Helpers ──
+
+function str(v, name, trim = true) {
+  if (typeof v !== 'string' && typeof v !== 'number') throw new AuthError(400, 'bad_request', name + ' is required');
+  const s = trim ? String(v).trim() : String(v);
+  if (!s || s.length > 200) throw new AuthError(400, 'bad_request', name + ' is required');
+  return s;
+}
+function id(v) {
+  const s = String(v == null ? '' : v);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(s)) throw new AuthError(400, 'bad_request', 'Invalid id');
+  return s;
+}
+function notArchived(b) {
+  if (b.data.archived) throw new AuthError(403, 'archived', 'This company account has been deactivated. Contact AppCentrik support.');
+}
+async function bizByCode(ctx, code) {
+  const c = code.toUpperCase();
+  return (await ctx.db.list('businesses')).find((b) => String(b.data.companyCode || '').toUpperCase() === c) || null;
+}
+// What any phone may see about a shop: never passwords, PINs or the owner's username
+const SECRET = /pass|pin|secret|token|key/i;
+export function publicBiz(b) {
+  const out = { id: b.id };
+  for (const [k, v] of Object.entries(b.data)) if (!SECRET.test(k) && k !== 'ownerUser') out[k] = v;
+  return out;
+}
+async function privateSecrets(ctx, biz) {
+  const d = await ctx.db.get(`businesses/${biz}/private/secrets`);
+  return d ? d.data : {};
+}
+async function staffPinMatches(ctx, biz, staff, pin) {
+  const sec = await ctx.db.get(`businesses/${biz}/staff_secrets/${staff.id}`);
+  return secretMatches(pin, sec && sec.data.pin, staff.data.pin);
+}
+
+// ── Passwords and PINs: hashed (PBKDF2-SHA256) when available, else the old plain text ──
+const PBKDF2_ITER = 100000;
+export async function hashSecret(plain, saltB64) {
+  const salt = saltB64 ? b64d(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(plain)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: PBKDF2_ITER }, key, 256);
+  return `pbkdf2$${PBKDF2_ITER}$${b64e(salt)}$${b64e(new Uint8Array(bits))}`;
+}
+export async function secretMatches(plain, hashed, legacyPlain) {
+  if (typeof hashed === 'string' && hashed.startsWith('pbkdf2$')) {
+    const [, iter, salt, want] = hashed.split('$');
+    if (+iter !== PBKDF2_ITER) {
+      const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(plain)), 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: b64d(salt), iterations: +iter }, key, 256);
+      return safeEqual(b64e(new Uint8Array(bits)), want);
+    }
+    return safeEqual((await hashSecret(plain, salt)).split('$')[3], want);
+  }
+  if (legacyPlain == null || legacyPlain === '') return false;
+  return safeEqual(String(plain), String(legacyPlain));
+}
+async function safeEqual(a, b) {
+  const enc = new TextEncoder();
+  const [x, y] = await Promise.all([a, b].map((s) => crypto.subtle.digest('SHA-256', enc.encode(s))));
+  const xa = new Uint8Array(x), ya = new Uint8Array(y);
+  let diff = 0;
+  for (let i = 0; i < xa.length; i++) diff |= xa[i] ^ ya[i];
+  return diff === 0;
+}
+
+// ── Wrong-guess limit (per account), kept where only the API can see it ──
+async function limitPath(key) { return 'auth_limits/' + await sha256Hex(key); }
+async function checkLimit(ctx, key) {
+  const d = await ctx.db.get(await limitPath(key));
+  const now = Math.floor(Date.now() / 1000);
+  if (d && d.data.until && d.data.until > now) {
+    const mins = Math.ceil((d.data.until - now) / 60);
+    throw new AuthError(429, 'too_many_tries', `Too many wrong tries. Try again in ${mins} minute${mins > 1 ? 's' : ''}.`);
+  }
+}
+async function fail(ctx, key) {
+  const path = await limitPath(key);
+  const d = await ctx.db.get(path);
+  const now = Math.floor(Date.now() / 1000);
+  let fails = d && d.data.until && d.data.until <= now ? 0 : (d ? d.data.fails || 0 : 0);
+  fails++;
+  const data = { fails, last: now };
+  if (fails >= MAX_FAILS) { data.until = now + LOCK_SECS; data.fails = 0; }
+  await ctx.db.commit([{ set: path, data }]);
+}
+async function clearLimit(ctx, key) {
+  const path = await limitPath(key);
+  if (await ctx.db.get(path)) await ctx.db.commit([{ delete: path }]);
+}
+
+// ── What a login gives back: a Firebase custom token + an API session ──
+async function grant(ctx, claims, extra) {
+  const uid = claims.role === 'superadmin' ? 'superadmin'
+    : claims.role === 'staff' ? `staff:${claims.biz}:${claims.sid}` : `${claims.role}:${claims.biz}`;
+  return {
+    role: claims.role,
+    token: await customToken(ctx.env, uid, claims),
+    session: await makeSession(ctx.env, claims),
+    ...extra,
+  };
+}
+
+/** Firebase custom token (RS256, signed with the service account). */
+export async function customToken(env, uid, claims) {
+  const now = Math.floor(Date.now() / 1000);
+  const enc = (o) => b64e(new TextEncoder().encode(JSON.stringify(o)));
+  if (!env.FIREBASE_SERVICE_ACCOUNT) {
+    // Local tests against the Firebase Auth emulator accept an unsigned token
+    if (env.FIRESTORE_EMULATOR_HOST) {
+      return enc({ alg: 'none', typ: 'JWT' }) + '.' + enc({ iss: 'emulator', sub: 'emulator', aud: TOKEN_AUD, iat: now, exp: now + 3600, uid, claims }) + '.';
+    }
+    throw new Error('FIREBASE_SERVICE_ACCOUNT secret is not set');
+  }
+  const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
+  const unsigned = enc({ alg: 'RS256', typ: 'JWT' }) + '.' +
+    enc({ iss: sa.client_email, sub: sa.client_email, aud: TOKEN_AUD, iat: now, exp: now + 3600, uid, claims });
+  const key = await crypto.subtle.importKey('pkcs8', pemToDer(sa.private_key), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
+  return unsigned + '.' + b64e(new Uint8Array(sig));
+}
+
+// ── API session: aps.<payload>.<HMAC-SHA256 with the API_KEY secret> ──
+async function hmacKey(env) {
+  if (!env.API_KEY || env.API_KEY.length < 32) throw new Error('API_KEY secret is missing or shorter than 32 characters');
+  return crypto.subtle.importKey('raw', new TextEncoder().encode('session:' + env.API_KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+export async function makeSession(env, claims) {
+  const payload = b64e(new TextEncoder().encode(JSON.stringify({ ...claims, exp: Math.floor(Date.now() / 1000) + SESSION_SECS })));
+  const sig = await crypto.subtle.sign('HMAC', await hmacKey(env), new TextEncoder().encode(payload));
+  return `aps.${payload}.${b64e(new Uint8Array(sig))}`;
+}
+export async function readSession(env, token) {
+  const m = /^aps\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(token || '');
+  if (!m) return null;
+  const ok = await crypto.subtle.verify('HMAC', await hmacKey(env), b64d(m[2]), new TextEncoder().encode(m[1]));
+  if (!ok) return null;
+  const s = JSON.parse(new TextDecoder().decode(b64d(m[1])));
+  return s.exp > Math.floor(Date.now() / 1000) ? s : null;
+}
+async function sessionFrom(ctx, roles) {
+  const m = /^Bearer (.+)$/.exec(ctx.request.headers.get('Authorization') || '');
+  const s = m ? await readSession(ctx.env, m[1].trim()) : null;
+  if (!s || !roles.includes(s.role)) throw new AuthError(401, 'unauthorized', 'Please sign in again');
+  return s;
+}
+
+// ── Encoding ──
+async function sha256Hex(s) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+function b64e(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64d(s) {
+  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+function pemToDer(pem) {
+  return b64d(pem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '').replace(/\+/g, '-').replace(/\//g, '_')).buffer;
+}

@@ -13,6 +13,7 @@ import {
 import { slipHtml, slipsDocument } from './slip.js';
 import { calcPayroll, cfgForMonth, defaultSalaryCfg } from '../../shared/payroll.js';
 import { runNotifications, runPunchPing, loadDay, dayInfo } from './notify.js';
+import { handleAuth } from './auth.js';
 
 export default {
   // Cron (wrangler.toml [triggers]): owner push notifications
@@ -23,6 +24,7 @@ export default {
     try {
       const path = new URL(request.url).pathname.replace(/\/+$/, '');
       if (path === '/ping/punch') return await punchPing(request, env, ctx);
+      if (path.startsWith('/auth/')) return await handleAuth(request, env);
       return await handle(request, env);
     } catch (e) {
       if (e instanceof HttpError) return json({ error: { code: e.code, message: e.message } }, e.status);
