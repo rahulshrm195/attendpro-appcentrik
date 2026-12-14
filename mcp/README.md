@@ -3,7 +3,8 @@
 Lets an AI agent such as **Hermes** work with AttendPro directly: who is in, punches to
 fix, salaries, salary slips and advances. It goes through the AttendPro API (the
 Cloudflare Worker in [`../worker`](../worker)), so salaries use exactly the same rules as
-the app, and every change it makes is marked with the bot's name.
+the app, and every change it makes is marked with the bot's name. It signs in with a
+**bot login** (email and password), the same way as the LathePro and orders bots.
 
 ## Tools
 
@@ -25,28 +26,30 @@ The bot **can't** add or delete staff, approve requests, record salary payments 
 salary settings; the owner does those in the app. Staff can be named loosely ("mukesh",
 "Kashish"); the server asks for the full name when two people match.
 
-## A separate AttendPro bot on Telegram (recommended)
+## A separate AttendPro bot (recommended)
 
 One command makes a Hermes bot just for AttendPro, separate from your other bots (its own
-memory, chats and Telegram bot), with payroll instructions and two monthly reports:
+memory and chats), with payroll instructions. Telegram and the two monthly reports are optional:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rahulshrm195/attendpro-appcentrik/main/mcp/create-bot.sh | bash
 ```
 
-Have ready: a bot key from AttendPro → Settings → AI Assistant Access, a new Telegram bot
-token from @BotFather, and your Telegram user ID from @userinfobot. The script:
+Have ready: a bot login (email and password) from AttendPro → Settings → AI Assistant
+Access → Create Bot Login. Only for Telegram: a new bot token from @BotFather and your
+Telegram user ID from @userinfobot (press Enter at the token to skip Telegram). The script:
 
 1. Creates the Hermes bot `attendpro` (`hermes profile create`; it uses the same AI model and
    keys as your main Hermes) and sets its time zone to India.
 2. Gives it [`SOUL.md`](SOUL.md): get every number from the tools, ask before any change,
    never invent punch times, the month-end routine.
-3. Connects the AttendPro tools (runs `setup.sh` for this bot).
-4. Connects its Telegram bot, for your user ID only (checked with Telegram first).
-5. Adds two jobs that report to you on Telegram and change nothing:
+3. Connects the AttendPro tools (runs `setup.sh` for this bot: email, then password).
+4. Optional: connects its Telegram bot, for your user ID only (checked with Telegram first).
+5. Only with Telegram: adds two jobs that report to you on Telegram and change nothing:
    - **28th, 7:00 PM**: punches to fix before month end (and what auto-fix would clean up).
    - **1st, 10:00 AM**: last month's payroll table and total, open problems, pending requests.
-6. Starts it as a background service (`attendpro gateway install`).
+6. Starts it: in the Hermes app's shared gateway if that runs your bots, otherwise as a
+   background service (`attendpro gateway install`).
 
 Safe to run again: it keeps what is set up and fills in what is missing. `BOT_NAME=payroll`
 in front of `bash` picks another name. Afterwards: `attendpro chat` on the Mac,
@@ -55,9 +58,9 @@ in front of `bash` picks another name. Afterwards: `attendpro chat` on the Mac,
 ## Setup in an existing Hermes bot
 
 
-**1. Make a bot key.** In AttendPro → **Settings → AI Assistant Access**: name `hermes`,
-press **Create bot key** and copy the key (it starts with `apb.` and isn't shown again).
-A key works for that one shop only. **Switch off** stops it at once.
+**1. Create the bot login.** In AttendPro → **Settings → AI Assistant Access**: name
+`attendpro`, press **Create Bot Login** and copy the email and password shown (the password
+isn't shown again). The login works for that one shop only. **Deactivate** cuts it off at once.
 
 **2. On the Mac (or Linux server) that runs Hermes**, open **Terminal** and run:
 
@@ -65,9 +68,10 @@ A key works for that one shop only. **Switch off** stops it at once.
 curl -fsSL https://raw.githubusercontent.com/rahulshrm195/attendpro-appcentrik/main/mcp/setup.sh | bash
 ```
 
-It checks Node.js (20+), downloads this server to `~/attendpro-mcp`, asks for the bot key
-(hidden), checks it works, then saves it in `~/.hermes/.env` and adds `attendpro` to
-`~/.hermes/config.yaml` (keeping a backup). If the key check fails it changes nothing.
+It checks Node.js (20+), downloads this server to `~/attendpro-mcp`, asks for the bot email
+and password (hidden), checks the login works, then saves it in `~/.hermes/.env` and adds
+`attendpro` to `~/.hermes/config.yaml` (keeping a backup). If the login check fails it
+changes nothing.
 For a separate Hermes profile put `HERMES_HOME="…"` in front of `bash`.
 
 **3. Restart Hermes** (or type `/reload mcp` in a Hermes chat), then ask e.g.
@@ -86,7 +90,8 @@ cd ~/attendpro-mcp/mcp && npm install --omit=dev
 `~/.hermes/.env`:
 
 ```
-ATTENDPRO_KEY=apb.…paste-the-bot-key…
+ATTENDPRO_EMAIL=attendpro-xxxxxx@bots.attendpro.appcentrik.in
+ATTENDPRO_PASSWORD=paste-the-generated-password
 ```
 
 `~/.hermes/config.yaml` (use the output of `which node` and your real home path):
@@ -97,22 +102,27 @@ mcp_servers:
     command: "/opt/homebrew/bin/node"
     args: ["/Users/YOU/attendpro-mcp/mcp/server.js"]
     env:
-      ATTENDPRO_KEY: "${ATTENDPRO_KEY}"
+      ATTENDPRO_EMAIL: "${ATTENDPRO_EMAIL}"
+      ATTENDPRO_PASSWORD: "${ATTENDPRO_PASSWORD}"
 ```
 
-Check the key: `ATTENDPRO_KEY=… node ~/attendpro-mcp/mcp/server.js --check`
+Check the login: `ATTENDPRO_EMAIL=… ATTENDPRO_PASSWORD=… node ~/attendpro-mcp/mcp/server.js --check`
 </details>
 
 ## Updating
 
-Run the same `curl … | bash` command again (paste the key again), then `/reload mcp` in Hermes.
+Run the same `curl … | bash` command again (enter the email and password again), then
+`/reload mcp` in Hermes.
 
 ## How it works
 
-- Bot key: `apb.<business id>.<40 random letters/digits>`, made in the app. Only its
-  SHA-256 is stored, at `businesses/{biz}/bots/{hash}` `{name, active, hint, createdAt}`.
+- Bot login: email `<name>-<6 random>@bots.attendpro.appcentrik.in` and a 20-letter
+  password, made in the app. The password itself is never stored: the app saves
+  `bot_logins/{sha256(email)}` `{biz}` and `businesses/{biz}/bots/{sha256(email + "\n" + password)}`
+  `{name, email, active, createdAt}`. The server sends it as HTTP Basic auth.
 - The Worker accepts it like the master API key, but only for `/biz/{that business}/…`,
-  and refuses adding staff and `/notify/run`. Edits it makes carry
+  and refuses adding staff and `/notify/run`. Older bot keys (`ATTENDPRO_KEY=apb.…`)
+  still work. Edits it makes carry
   `lastApiEdit.by: "bot:<name>"`; sessions and advances carry `source: "bot"`, `bot: <name>`.
 - `ATTENDPRO_API` points the server at another Worker address (default
   `https://attendpro-api.rahulshrm195.workers.dev`).

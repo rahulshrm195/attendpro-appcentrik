@@ -39,26 +39,30 @@ fi
 ok "Installed packages"
 SERVER="$APP_DIR/mcp/server.js"
 
-# ── 3. Bot key → ~/.hermes/.env ──
-say "3/5  Bot key (from AttendPro → Settings → AI Assistant Access)"
+# ── 3. Bot login → ~/.hermes/.env ──
+say "3/5  Bot login (from AttendPro → Settings → AI Assistant Access → Create Bot Login)"
 [ -d "$HERMES_DIR" ] || fail "Can't find $HERMES_DIR. Is Hermes installed for this Mac user? (Set HERMES_HOME if it lives elsewhere.)"
-printf 'Bot key, starts with apb. (hidden while you paste): '
-stty -echo < /dev/tty; read -r BOT_KEY < /dev/tty || true; stty echo < /dev/tty; echo
-BOT_KEY="$(printf '%s' "$BOT_KEY" | tr -d '[:space:]')"
-[ -n "$BOT_KEY" ] || fail "No key entered."
+printf 'Bot email (ends with @bots.attendpro.appcentrik.in): '
+read -r BOT_EMAIL < /dev/tty || true
+BOT_EMAIL="$(printf '%s' "$BOT_EMAIL" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+[[ "$BOT_EMAIL" == *@* ]] || fail "That doesn't look like the bot email. Nothing was changed in Hermes."
+printf 'Bot password (hidden while you paste): '
+stty -echo < /dev/tty; read -r BOT_PASSWORD < /dev/tty || true; stty echo < /dev/tty; echo
+BOT_PASSWORD="$(printf '%s' "$BOT_PASSWORD" | tr -d '[:space:]')"
+[ -n "$BOT_PASSWORD" ] || fail "No password entered. Nothing was changed in Hermes."
 
-printf '   Checking the key… '
-if ! CHECK="$(ATTENDPRO_KEY="$BOT_KEY" "$NODE_BIN" "$SERVER" --check 2>/dev/null)"; then
-  echo; fail "${CHECK:-Key check failed.} Nothing was changed in Hermes."
+printf '   Checking the login… '
+if ! CHECK="$(env -u ATTENDPRO_KEY ATTENDPRO_EMAIL="$BOT_EMAIL" ATTENDPRO_PASSWORD="$BOT_PASSWORD" "$NODE_BIN" "$SERVER" --check 2>/dev/null)"; then
+  echo; fail "${CHECK:-Login check failed.} Nothing was changed in Hermes."
 fi
 echo; ok "$CHECK"
 
 touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
 TMP="$(mktemp)"
-grep -v -E '^ATTENDPRO_KEY=' "$ENV_FILE" > "$TMP" || true
-printf 'ATTENDPRO_KEY=%s\n' "$BOT_KEY" >> "$TMP"
+grep -v -E '^(ATTENDPRO_KEY|ATTENDPRO_EMAIL|ATTENDPRO_PASSWORD)=' "$ENV_FILE" > "$TMP" || true
+printf 'ATTENDPRO_EMAIL=%s\nATTENDPRO_PASSWORD=%s\n' "$BOT_EMAIL" "$BOT_PASSWORD" >> "$TMP"
 cat "$TMP" > "$ENV_FILE"; rm -f "$TMP"
-ok "Saved the key in $ENV_FILE"
+ok "Saved the login in $ENV_FILE"
 
 # ── 4. Register the server in ~/.hermes/config.yaml ──
 say "4/5  Adding the AttendPro server to Hermes ($CONFIG_FILE)"
@@ -67,21 +71,28 @@ BLOCK="  attendpro:
     command: \"$NODE_BIN\"
     args: [\"$SERVER\"]
     env:
-      ATTENDPRO_KEY: \"\${ATTENDPRO_KEY}\""
+      ATTENDPRO_EMAIL: \"\${ATTENDPRO_EMAIL}\"
+      ATTENDPRO_PASSWORD: \"\${ATTENDPRO_PASSWORD}\""
+cp "$CONFIG_FILE" "$CONFIG_FILE.bak-attendpro"
 if grep -q -E '^  attendpro:' "$CONFIG_FILE"; then
-  ok "Already there — left as is"
+  # replace the old block (e.g. one set up with a bot key) with the login one
+  TMP="$(mktemp)"
+  BLOCK="$BLOCK" awk '
+    skip && /^(  [^ ]|[^ ])/ { skip=0 }
+    /^  attendpro:[[:space:]]*$/ { print ENVIRON["BLOCK"]; skip=1; next }
+    !skip { print }' "$CONFIG_FILE" > "$TMP"
+  cat "$TMP" > "$CONFIG_FILE"; rm -f "$TMP"
+  ok "Updated (backup of the old file: $CONFIG_FILE.bak-attendpro)"
+elif grep -q -E '^mcp_servers:[[:space:]]*$' "$CONFIG_FILE"; then
+  # insert right under the existing mcp_servers: line
+  TMP="$(mktemp)"
+  BLOCK="$BLOCK" awk '{print} /^mcp_servers:[[:space:]]*$/ && !done {print ENVIRON["BLOCK"]; done=1}' "$CONFIG_FILE" > "$TMP"
+  cat "$TMP" > "$CONFIG_FILE"; rm -f "$TMP"
+  ok "Added (backup of the old file: $CONFIG_FILE.bak-attendpro)"
+elif grep -q -E '^mcp_servers:' "$CONFIG_FILE"; then
+  fail "Your config has 'mcp_servers:' written in a form I can't safely edit. Add the attendpro block by hand (see $APP_DIR/mcp/README.md). Backup: $CONFIG_FILE.bak-attendpro"
 else
-  cp "$CONFIG_FILE" "$CONFIG_FILE.bak-attendpro"
-  if grep -q -E '^mcp_servers:[[:space:]]*$' "$CONFIG_FILE"; then
-    # insert right under the existing mcp_servers: line
-    TMP="$(mktemp)"
-    awk -v block="$BLOCK" '{print} /^mcp_servers:[[:space:]]*$/ && !done {print block; done=1}' "$CONFIG_FILE" > "$TMP"
-    cat "$TMP" > "$CONFIG_FILE"; rm -f "$TMP"
-  elif grep -q -E '^mcp_servers:' "$CONFIG_FILE"; then
-    fail "Your config has 'mcp_servers:' written in a form I can't safely edit. Add the attendpro block by hand (see $APP_DIR/mcp/README.md). Backup: $CONFIG_FILE.bak-attendpro"
-  else
-    printf '\nmcp_servers:\n%s\n' "$BLOCK" >> "$CONFIG_FILE"
-  fi
+  printf '\nmcp_servers:\n%s\n' "$BLOCK" >> "$CONFIG_FILE"
   ok "Added (backup of the old file: $CONFIG_FILE.bak-attendpro)"
 fi
 

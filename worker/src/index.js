@@ -1,6 +1,7 @@
 // AttendPro API — Cloudflare Worker
-// All routes except /health and /ping/punch need:  Authorization: Bearer <API_KEY>
-// or a bot key (apb.<bizId>.<secret>, made in the app: Settings → AI Assistant Access),
+// All routes except /health and /ping/punch need:  Authorization: Bearer <API_KEY>,
+// a bot login (Basic <email:password>) or a bot key (apb.<bizId>.<secret>), both made in
+// the app (Settings → AI Assistant Access). A bot login or key
 // which only reaches its own business and can't add staff or run notifications.
 // See worker/README.md for setup and endpoint reference.
 
@@ -102,7 +103,29 @@ async function handle(request, env) {
 // businesses/{bizId}/bots/{sha256 hex} {name, active, ...}; the owner makes and
 // switches them off in the app (Settings → AI Assistant Access).
 const BOT_KEY = /^apb\.([A-Za-z0-9_-]{1,128})\.([A-Za-z0-9]{32,64})$/;
+// Bot login (email + password, like the LathePro and orders bots), sent as HTTP Basic.
+// bot_logins/{sha256(email)} {biz} says which business it belongs to; the login itself is
+// businesses/{biz}/bots/{sha256(email + "\n" + password)} {name, email, active, ...}.
+async function authorizeLogin(header, env) {
+  let email = '', password = '';
+  try {
+    const raw = new TextDecoder().decode(Uint8Array.from(atob(header.trim()), (c) => c.charCodeAt(0)));
+    const i = raw.indexOf(':');
+    if (i > 0) { email = raw.slice(0, i).trim().toLowerCase(); password = raw.slice(i + 1); }
+  } catch { /* not base64 */ }
+  const wrong = new HttpError(401, 'unauthorized', 'Bot email or password is wrong, or this bot login is switched off (AttendPro → Settings → AI Assistant Access)');
+  if (!email || !password || email.length > 200 || password.length > 200) throw wrong;
+  const db = createFirestore(env);
+  const idx = await db.get(`bot_logins/${await sha256Hex(email)}`);
+  const biz = idx && typeof idx.data.biz === 'string' ? idx.data.biz : '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(biz)) throw wrong;
+  const doc = await db.get(`businesses/${biz}/bots/${await sha256Hex(email + '\n' + password)}`);
+  if (!doc || doc.data.active !== true || doc.data.email !== email) throw wrong;
+  return { bot: true, bizId: biz, name: String(doc.data.name || 'bot'), db };
+}
 async function authorize(request, env) {
+  const basic = /^Basic (.+)$/.exec(request.headers.get('Authorization') || '');
+  if (basic) return authorizeLogin(basic[1], env);
   const m = /^Bearer (.+)$/.exec(request.headers.get('Authorization') || '');
   const token = m ? m[1].trim() : '';
   const b = BOT_KEY.exec(token);

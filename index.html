@@ -49,7 +49,7 @@ const db   = getFirestore(app);
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.31.0';
+const APP_VERSION = 'v1.32.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -4950,48 +4950,55 @@ window.testOwnerPush=async function(){
 };
 
 // ─────────────────────────────────────────────
-//  AI ASSISTANT ACCESS — bot keys for the AttendPro MCP server (mcp/)
-//  Key: apb.<BIZ_ID>.<40 random letters/digits>. Only its SHA-256 is stored, at
-//  businesses/{BIZ_ID}/bots/{hash} {name, active, hint, createdAt}; the Worker
-//  checks it and lets the bot reach this business only (worker/src/index.js).
+//  AI ASSISTANT ACCESS — bot logins for the AttendPro MCP server (mcp/)
+//  Bot login: email <name>-<6 random>@bots.attendpro.appcentrik.in + 20-letter password,
+//  like the LathePro and orders bots. Stored as businesses/{BIZ_ID}/bots/{sha256(email+"\n"+password)}
+//  {name, email, kind:'login', active, createdAt} and bot_logins/{sha256(email)} {biz, bot}.
+//  The Worker checks it and lets the bot reach this business only (worker/src/index.js).
+//  Older bot keys (apb.…) are listed too and still work.
 // ─────────────────────────────────────────────
 const BOT_SETUP_CMD='curl -fsSL https://raw.githubusercontent.com/rahulshrm195/attendpro-appcentrik/main/mcp/setup.sh | bash';
+const BOT_DOMAIN='bots.attendpro.appcentrik.in';
 async function sha256Hex(t){const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t));return [...new Uint8Array(d)].map(x=>x.toString(16).padStart(2,'0')).join('');}
+function botRandom(n,A){const r=crypto.getRandomValues(new Uint8Array(n));let s='';for(const x of r)s+=A[x%A.length];return s;}
 window.renderBots=async function(){
   const el=document.getElementById('bot-list');if(!el||!BIZ_ID)return;
   el.innerHTML='<span style="color:var(--muted)">Loading…</span>';
   try{
     const L=(await fbList(`businesses/${BIZ_ID}/bots`)).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
-    if(!L.length){el.innerHTML='<span style="color:var(--muted)">No bot keys yet.</span>';return;}
+    if(!L.length){el.innerHTML='<span style="color:var(--muted)">No bot logins yet.</span>';return;}
     el.innerHTML=L.map(b=>{
       const when=b.createdAt?new Date(b.createdAt).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}):'';
+      const who=b.email?ksEsc(b.email):'key …'+ksEsc(b.hint||'');
       return `<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--border);flex-wrap:wrap;">
-        <div style="flex:1;min-width:150px;"><b>🤖 ${ksEsc(b.name||'bot')}</b> <span style="color:var(--muted);font-size:12px;">…${ksEsc(b.hint||'')}${when?' · made '+when:''}</span><br>
-        <span style="font-size:12px;font-weight:700;color:${b.active?'var(--green)':'var(--red,#e5484d)'}">${b.active?'● On':'○ Switched off'}</span></div>
-        <button class="btn btn-ghost btn-sm" onclick="toggleBotKey('${ksEsc(b.id)}',${!b.active})">${b.active?'Switch off':'Switch on'}</button>
-        <button class="btn btn-ghost btn-sm" onclick="deleteBotKey('${ksEsc(b.id)}','${ksEsc(b.name||'bot')}')">Delete</button>
+        <div style="flex:1;min-width:150px;"><b>🤖 ${ksEsc(b.name||'bot')}</b> <span style="color:var(--muted);font-size:12px;word-break:break-all;">${who}${when?' · made '+when:''}</span><br>
+        <span style="font-size:12px;font-weight:700;color:${b.active?'var(--green)':'var(--red,#e5484d)'}">${b.active?'● Active':'○ Deactivated'}</span></div>
+        <button class="btn btn-ghost btn-sm" onclick="toggleBotKey('${ksEsc(b.id)}',${!b.active})">${b.active?'Deactivate':'Activate'}</button>
+        <button class="btn btn-ghost btn-sm" onclick="deleteBotKey('${ksEsc(b.id)}','${ksEsc(b.name||'bot')}','${ksEsc(b.email||'')}')">Delete</button>
       </div>`;}).join('');
   }catch(e){el.innerHTML='<span style="color:var(--muted)">Could not load: '+ksEsc(e.message)+'</span>';}
 };
-window.createBotKey=async function(){
+window.createBotLogin=async function(){
   const name=(document.getElementById('bot-name').value||'hermes').trim();
   if(!/^[A-Za-z0-9 _-]{1,30}$/.test(name))return toast('Name: letters, numbers, space, - or _',true);
   if(!/^[A-Za-z0-9_-]{1,128}$/.test(BIZ_ID||''))return toast('Open your shop first',true);
-  const A='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  const r=crypto.getRandomValues(new Uint8Array(40));let secret='';
-  for(const x of r)secret+=A[x%62];
-  const key=`apb.${BIZ_ID}.${secret}`;
+  const slug=(name.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,20))||'hermes';
+  const email=`${slug}-${botRandom(6,'abcdefghijkmnpqrstuvwxyz23456789')}@${BOT_DOMAIN}`;
+  const password=botRandom(20,'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789');
   try{
-    await fbSet(`businesses/${BIZ_ID}/bots/${await sha256Hex(key)}`,{name,active:true,hint:secret.slice(-4),createdAt:Date.now()});
+    await fbSet(`businesses/${BIZ_ID}/bots/${await sha256Hex(email+'\n'+password)}`,{name,email,kind:'login',active:true,createdAt:Date.now()});
+    await fbSet(`bot_logins/${await sha256Hex(email)}`,{biz:BIZ_ID,createdAt:Date.now()});
   }catch(e){return toast('Could not save: '+e.message,true);}
   document.getElementById('bot-name').value='';
   const box=document.getElementById('bot-new');
+  const field=(label,val)=>`<div style="margin-top:8px;font-size:12px;color:var(--muted);">${label}</div>
+    <div style="display:flex;gap:8px;align-items:center;"><div style="flex:1;font-family:monospace;font-size:12px;word-break:break-all;background:var(--s2,rgba(0,0,0,.05));padding:8px;border-radius:6px;">${ksEsc(val)}</div>
+    <button class="btn btn-ghost btn-sm" onclick="copyText(this.dataset.k,'${label}')" data-k="${ksEsc(val)}">Copy</button></div>`;
   box.style.display='';
   box.innerHTML=`<div style="background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.3);border-radius:10px;padding:12px;font-size:13px;">
-    <b>✓ Bot key for “${ksEsc(name)}”</b> — copy it now; it isn't shown again.
-    <div style="font-family:monospace;font-size:12px;word-break:break-all;background:var(--s2,rgba(0,0,0,.05));padding:8px;border-radius:6px;margin:8px 0;">${ksEsc(key)}</div>
-    <button class="btn btn-primary btn-sm" onclick="copyText(this.dataset.k,'Bot key')" data-k="${ksEsc(key)}">Copy key</button>
-    <div style="margin-top:12px;">On the Mac that runs Hermes, open <b>Terminal</b>, paste this and press Enter. It asks for the key:</div>
+    <b>✓ Bot login for “${ksEsc(name)}”</b> — copy the password now; it isn't shown again.
+    ${field('Email',email)}${field('Password',password)}
+    <div style="margin-top:12px;">On the Mac that runs Hermes, open <b>Terminal</b>, paste this and press Enter. It asks for the email and password:</div>
     <div style="font-family:monospace;font-size:12px;word-break:break-all;background:var(--s2,rgba(0,0,0,.05));padding:8px;border-radius:6px;margin:8px 0;">${ksEsc(BOT_SETUP_CMD)}</div>
     <button class="btn btn-ghost btn-sm" onclick="copyText(this.dataset.k,'Setup command')" data-k="${ksEsc(BOT_SETUP_CMD)}">Copy command</button>
     <div style="margin-top:10px;color:var(--muted);font-size:12px;">Then restart Hermes (or type <b>/reload mcp</b>) and ask e.g. “Who is in today?” or “Show the punches to fix this month”.</div>
@@ -4999,14 +5006,17 @@ window.createBotKey=async function(){
   renderBots();
 };
 window.toggleBotKey=async function(id,on){
-  try{await fbSet(`businesses/${BIZ_ID}/bots/${id}`,{active:!!on});toast(on?'✓ Bot key switched on':'Bot key switched off');}
+  try{await fbSet(`businesses/${BIZ_ID}/bots/${id}`,{active:!!on});toast(on?'✓ Bot login activated':'Bot login deactivated');}
   catch(e){toast('Error: '+e.message,true);}
   renderBots();
 };
-window.deleteBotKey=async function(id,name){
-  if(!confirm(`Delete the bot key “${name}”? The assistant using it stops working.`))return;
-  try{await deleteDoc(doc(db,`businesses/${BIZ_ID}/bots/${id}`));toast('Bot key deleted');}
-  catch(e){toast('Error: '+e.message,true);}
+window.deleteBotKey=async function(id,name,email){
+  if(!confirm(`Delete the bot login “${name}”? The assistant using it stops working.`))return;
+  try{
+    await deleteDoc(doc(db,`businesses/${BIZ_ID}/bots/${id}`));
+    if(email)await deleteDoc(doc(db,`bot_logins/${await sha256Hex(email)}`)).catch(()=>{});
+    toast('Bot login deleted');
+  }catch(e){toast('Error: '+e.message,true);}
   renderBots();
 };
 window.saveOwnerPushPrefs=async function(){
@@ -6219,7 +6229,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div style="font-family:var(--fh);font-size:28px;font-weight:800;letter-spacing:-1px;margin-bottom:8px;">Manage your staff<br><span style="background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;">the smart way</span></div>
     <div style="color:var(--muted);font-size:14px;line-height:1.6;max-width:320px;margin:0 auto 14px;">Attendance, payroll, leaves & advances — all in one place. Built for small businesses.</div>
-    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.31.0</span>
+    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.32.0</span>
   </div>
   <div class="feature-grid">
     <div class="feature-card"><div class="feature-icon">👁️</div><div class="feature-title">Selfie Proof</div><div class="feature-desc">Anti-proxy attendance with photo verification</div></div>
@@ -6709,11 +6719,11 @@ body.dk-body .sheet{border-radius:20px}
         <summary><span class="sg-icon">🤖</span><span class="sg-text"><span class="sg-title">AI Assistant Access</span><span class="sg-sub">Let an AI assistant (Hermes) check attendance and salaries</span></span></summary>
         <div class="sg-body">
       <div class="card">
-        <div class="card-title">🤖 Bot keys</div>
-        <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">A bot key lets an AI assistant on your computer see who is in, check and fix punches, work out salaries, make salary slips and give advances, for this shop only. It can't add or delete staff, approve requests, record salary payments or change settings. Switch a key off to stop it at once.</p>
+        <div class="card-title">🤖 Bot logins</div>
+        <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">A bot login (email and password) lets an AI assistant on your computer see who is in, check and fix punches, work out salaries, make salary slips and give advances, for this shop only. It can't add or delete staff, approve requests, record salary payments or change settings. Deactivate it to stop it at once.</p>
         <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
           <div class="form-group" style="margin-bottom:0;flex:1;min-width:160px;"><label class="form-label">Name</label><input class="form-input" id="bot-name" placeholder="hermes" maxlength="30"></div>
-          <button class="btn btn-primary btn-sm" onclick="createBotKey()">Create bot key</button>
+          <button class="btn btn-primary btn-sm" onclick="createBotLogin()">Create Bot Login</button>
         </div>
         <div id="bot-new" style="display:none;margin-top:12px;"></div>
         <div id="bot-list" style="margin-top:14px;font-size:13px;"></div>
@@ -7288,7 +7298,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.31.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.32.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7296,11 +7306,21 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.32.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.32.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>AI assistant: Settings → AI Assistant Access now makes a bot login (email and password), the same way as your other Hermes bots. Deactivate it any time; older bot keys keep working</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.31.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.31.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>AI assistant: Settings → AI Assistant Access makes a bot key so an assistant like Hermes can tell you who is in, show and fix punches, work out salaries, send salary slips and give advances — for your shop only. Switch a key off any time</span></div>

@@ -408,6 +408,37 @@ test('bot keys: own business only, switched-off keys refused, no staff adding', 
   assert.equal((await call('POST', '/notify/run', {}, BOT)).status, 403);
 });
 
+// ── Bot logins: email + password (Settings → AI Assistant Access → Create bot login) ──
+const LOGIN = 'hermes-k3x9q2@bots.attendpro.appcentrik.in';
+const PASS = 'Zq8' + 'x7'.repeat(10);
+const basic = (e, p) => 'Basic ' + Buffer.from(`${e}:${p}`).toString('base64');
+async function callAs(method, path, auth, body) {
+  const res = await worker.fetch(new Request('https://api.test' + path, {
+    method, headers: { Authorization: auth, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+  }), env);
+  return { status: res.status, body: await res.json() };
+}
+
+test('bot logins: right email + password only, own business only, switch-off works', async () => {
+  await db.commit([
+    { set: `bot_logins/${await sha(LOGIN)}`, data: { biz: 'B1' } },
+    { set: `${B}/bots/${await sha(LOGIN + '\n' + PASS)}`, data: { name: 'attendpro', email: LOGIN, active: true } },
+  ]);
+  const me = await callAs('GET', '/me', basic(LOGIN, PASS));
+  assert.equal(me.status, 200);
+  assert.deepEqual(me.body, { role: 'bot', bot: 'attendpro', business: { id: 'B1', name: 'SR Shoes', companyCode: 'SRS' } });
+  // email is not case-sensitive; password is
+  assert.equal((await callAs('GET', '/me', basic(LOGIN.toUpperCase(), PASS))).status, 200);
+  assert.equal((await callAs('GET', '/me', basic(LOGIN, PASS.toLowerCase()))).status, 401);
+  assert.equal((await callAs('GET', '/me', basic('nobody@bots.attendpro.appcentrik.in', PASS))).status, 401);
+  assert.equal((await callAs('GET', '/me', 'Basic not-base64!!')).status, 401);
+  assert.equal((await callAs('GET', '/biz/B1/staff', basic(LOGIN, PASS))).status, 200);
+  assert.equal((await callAs('GET', '/biz/B2/staff', basic(LOGIN, PASS))).status, 403);
+  assert.equal((await callAs('POST', '/biz/B1/staff', basic(LOGIN, PASS), { name: 'X', username: 'xx', pin: '1234' })).status, 403);
+  await db.commit([{ set: `${B}/bots/${await sha(LOGIN + '\n' + PASS)}`, data: { name: 'attendpro', email: LOGIN, active: false } }]);
+  assert.equal((await callAs('GET', '/me', basic(LOGIN, PASS))).status, 401);
+});
+
 test('bot edits and advances are marked with the bot name', async () => {
   const r = await call('PATCH', '/biz/B1/attendance/2026-06-03/S2', { session: 'new', in: '10:00', out: '18:00' }, BOT);
   assert.equal(r.status, 201);
