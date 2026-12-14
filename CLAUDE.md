@@ -42,7 +42,9 @@
   `lib/util.js` (staff by name, "9:30 pm" times), `setup.sh` (installs into Hermes on the
   Mac), `create-bot.sh` (makes a separate Hermes bot `attendpro`: profile, `SOUL.md`,
   bot login, optional Telegram + monthly jobs on the 28th and 1st, gateway), `README.md`. Tests: `npm test`, `npm run test:e2e` (server → Worker → emulator).
-  It has no pay maths of its own: payroll comes from the Worker.
+  It has no pay maths of its own: payroll comes from the Worker, which (like the app)
+  uses the payment for a paid month and the saved payroll sheet (`payroll_drafts`:
+  incentive, advance recovery) for an unpaid one.
 
 ## Pending requests (do in the next update, then remove from here)
 - Tab bar runs off the right edge on phones (Payroll/Staff/Settings hidden

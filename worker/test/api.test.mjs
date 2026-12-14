@@ -345,6 +345,26 @@ test('paid month payroll uses the saved payment (incentive)', async () => {
   assert.equal(body.pay.incentive, 250);
 });
 
+test('unpaid month payroll uses the incentive saved in the payroll sheet (like the app)', async () => {
+  const before = (await call('GET', '/biz/B1/payroll/2026-09/S1')).body;
+  assert.equal(before.payment.paid, false);
+  assert.equal(before.pay.incentive, 0);
+  await db.commit([
+    { set: `${B}/payroll_drafts/S1_2026-09`, data: { staffId: 'S1', month: '2026-09', incentive: 1265, ts: 1 } },
+    // a paid month ignores the draft: the payment is what counts
+    { set: `${B}/payroll_drafts/S2_2026-07`, data: { staffId: 'S2', month: '2026-07', incentive: 9999, ts: 1 } },
+  ]);
+  const one = (await call('GET', '/biz/B1/payroll/2026-09/S1')).body;
+  assert.equal(one.pay.incentive, 1265);
+  assert.equal(one.pay.gross, before.pay.gross + 1265);
+  const all = (await call('GET', '/biz/B1/payroll/2026-09')).body;
+  const row = JSON.stringify(all).includes('1265') || JSON.stringify(all).includes('1,265');
+  assert.ok(row, 'the everyone table includes the saved incentive');
+  assert.equal((await call('GET', '/biz/B1/payroll/2026-07/S2')).body.pay.incentive, 250);
+  // an explicit what-if still wins
+  assert.equal((await call('GET', '/biz/B1/payroll/2026-09/S1?incentive=0')).body.pay.incentive, 0);
+});
+
 test('salary slips: one staff and all staff, as HTML', async () => {
   let res = await worker.fetch(new Request('https://api.test/biz/B1/payroll/2026-09/S1/slip', { headers: { Authorization: 'Bearer ' + KEY } }), env);
   assert.equal(res.status, 200);

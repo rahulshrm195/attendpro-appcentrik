@@ -198,6 +198,7 @@ const P = {
   salaries: (b) => `businesses/${b}/salary_config`,
   ledgers: (b) => `businesses/${b}/advance_ledger`,
   payments: (b) => `businesses/${b}/payments`,
+  drafts: (b) => `businesses/${b}/payroll_drafts`,
 };
 
 async function requireBusiness(ctx, bizId) {
@@ -401,7 +402,7 @@ async function deleteSession(ctx, bizId, date, staffId, idxStr) {
 // ── Month data shared by attendance, payroll, slips, auto-fix and month-end ──
 async function loadMonth(ctx, bizId, month) {
   const { y, m, from, to } = monthRange(month);
-  const [staffDocs, cfgs, recs, marks, ledgers, advances, sett, pays] = await Promise.all([
+  const [staffDocs, cfgs, recs, marks, ledgers, advances, sett, pays, drafts] = await Promise.all([
     ctx.db.list(P.staff(bizId)),
     ctx.db.list(P.salaries(bizId)),
     ctx.db.list(P.recs(bizId), [['date', '>=', from], ['date', '<=', to]]),
@@ -410,6 +411,7 @@ async function loadMonth(ctx, bizId, month) {
     ctx.db.list(P.advances(bizId)),
     ctx.db.get(P.settings(bizId)),
     ctx.db.list(P.payments(bizId), [['month', '==', month]]),
+    ctx.db.list(P.drafts(bizId), [['month', '==', month]]),
   ]);
   const byId = (docs) => Object.fromEntries(docs.map((d) => [d.id, d.data]));
   const settings = sett ? sett.data : {};
@@ -418,6 +420,7 @@ async function loadMonth(ctx, bizId, month) {
     staff: staffDocs, staffMap: byId(staffDocs), cfgMap: byId(cfgs), ledgerMap: byId(ledgers),
     recs, recMap: recMapOf(recs), marks: markMapOf(marks),
     advances, payMap: Object.fromEntries(pays.map((d) => [d.data.staffId, d.data])),
+    draftMap: Object.fromEntries(drafts.map((d) => [d.data.staffId, d.data])),
     today: localParts(new Date(), ctx.tz), todayStr: todayStr(ctx.tz), tz: ctx.tz,
     weeklyOffPaid: settings.weeklyOffPaid !== false,
     holidayPaid: settings.holidayPaid !== false,
@@ -453,10 +456,13 @@ function autoStdHours(cfg) {
 
 // Payroll for one staff member. A paid month uses what was saved at payment
 // (incentive, advance recovered; outstanding = current balance + that recovery).
+// An unpaid month uses what the owner saved in the payroll sheet (payroll_drafts:
+// incentive, advance recovery), the same as the app's Payroll screens.
 function staffPayroll(M, sid, opts = {}) {
   const staff = M.staffMap[sid];
   const cfgDoc = M.cfgMap[sid];
   const paid = M.payMap[sid] || null;
+  const draft = paid ? null : (M.draftMap && M.draftMap[sid]) || null;
   const curBal = M.ledgerMap[sid] ? M.ledgerMap[sid].balance || 0 : 0;
   const result = computePayroll({
     cfg: cfgDoc || defaultSalaryCfg(),
@@ -465,8 +471,10 @@ function staffPayroll(M, sid, opts = {}) {
     ledgerBalance: curBal + (paid ? paid.advRecovered || 0 : 0),
     advances: M.advances.filter((a) => a.data.staffId === sid).map((a) => a.data),
     weeklyOffPaid: M.weeklyOffPaid, holidayPaid: M.holidayPaid,
-    incentive: opts.incentive != null ? opts.incentive : (paid ? paid.incentive || 0 : 0),
-    advanceRecover: opts.advanceRecover != null ? opts.advanceRecover : (paid ? paid.advRecovered || 0 : null),
+    incentive: opts.incentive != null ? opts.incentive
+      : paid ? paid.incentive || 0 : (draft && draft.incentive) || 0,
+    advanceRecover: opts.advanceRecover != null ? opts.advanceRecover
+      : paid ? paid.advRecovered || 0 : (draft && draft.advRecover != null ? draft.advRecover : null),
   });
   return {
     staffId: sid, staffName: staff.name, active: !!staff.active, salaryConfigured: !!cfgDoc,
