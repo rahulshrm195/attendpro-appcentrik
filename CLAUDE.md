@@ -56,10 +56,21 @@
 - Tab bar runs off the right edge on phones (Payroll/Staff/Settings hidden
   until swiped): two rows, or a fade + arrow hint. Owner to choose. (QR tab
   was moved into Settings in v1.22.4, so it is one tab shorter.)
-- Security fix (high priority): Firestore rules are fully open and owner
-  passwords / PINs are stored in plain text and readable by anyone. Staff
-  bank details (`staff_bank`, owner-only in the app) and emails are exposed too. Plan:
-  logins via the API, hashed passwords/PINs, then lock the rules.
+- Security fix (high priority, in progress): live Firestore rules (checked 2026-12-14)
+  allow anyone to read AND write everything under `businesses/` and read `meta/`
+  (super admin password). Owner passwords, kiosk/staff PINs are plain text; staff bank
+  details and emails are exposed. Plan, in order (no shop may get locked out):
+  1. ✅ Logins via the API (`worker/src/auth.js`, `/auth/*`): Firebase custom tokens +
+     API sessions, wrong-try limit. Old logins still work.
+  2. App signs in through `/auth/*` + `signInWithCustomToken`; kiosk staff-PIN and exit
+     checks via `/auth/verify-pin`, `/auth/kiosk-exit`; staff connect via `/auth/company`
+     (no more listing all businesses). Every device signs in once more (owner agreed?
+     ask before shipping). Add a "devices switched" count in super admin.
+  3. Move passwords/PINs to hashes in `businesses/{biz}/private/secrets` and
+     `staff_secrets/{sid}` (+ `meta_private/superadmin`), delete the plain text; password /
+     PIN changes go through the API.
+  4. Lock the rules by `request.auth.token.biz` / `role` / `sid`; test with the emulator;
+     the Oct 10 2026 ruleset stays in the console history for a one-click rollback.
 - Easier AM/PM reading in time lists (e.g. "9:13 pm" vs "9:13 am").
 - Optional: advances report per staff per month.
 - SR Shoes sent a second email about an issue — owner will forward it.

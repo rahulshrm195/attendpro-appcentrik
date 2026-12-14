@@ -131,6 +131,28 @@ Fix the problems, run the report again until it shows none, then pay from the
 salary table (or the CSV). For an incentive or a different advance amount for
 one person, use the single-staff payroll call shown at the end of the report.
 
+## Logins (`/auth/…`, security fix step 1)
+
+The app's logins are checked here, not on the phone ([`src/auth.js`](src/auth.js)).
+No API key; the browser calls them directly (CORS). All are `POST` with a JSON body:
+
+| Path | Body | Gives |
+| --- | --- | --- |
+| `/auth/company` | `{companyCode}` | the shop's public details (no passwords, PINs or owner username) |
+| `/auth/owner` | `{username, password, bizId?}` | owner login |
+| `/auth/staff` | `{companyCode or bizId, username, pin}` | staff login |
+| `/auth/kiosk` | `{companyCode, pin}` | shop kiosk login |
+| `/auth/superadmin` | `{password}` | super admin login |
+| `/auth/verify-pin` | `{staffId, pin}` + kiosk/owner session | is this staff PIN right |
+| `/auth/kiosk-exit` | `{pin}` + kiosk session | is the kiosk PIN right |
+
+A login answers `{role, token, session, business?, staffId?}`: `token` is a Firebase custom
+token (claims `role`, `biz`, `sid`) for `signInWithCustomToken`; `session` (`aps.…`, 12 h)
+goes in `Authorization: Bearer` for the session routes. 10 wrong tries lock that account
+for 15 minutes (`auth_limits/`). Passwords / PINs come from `businesses/{biz}/private/secrets`
+and `businesses/{biz}/staff_secrets/{sid}` (PBKDF2 hashes) when present, else the old
+plain-text fields. Needs Firebase Authentication switched on (done 2026-12-14).
+
 ## Endpoints
 
 Every request except `/health` needs `Authorization: Bearer <API_KEY>`, or a
