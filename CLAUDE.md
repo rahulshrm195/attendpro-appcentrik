@@ -27,13 +27,15 @@
   App side: Settings → Notifications (`renderOwnerPush`, `enableOwnerPush`).
   Tests: `cd worker && npm test` (Firestore emulator).
   Bot logins (email `<name>-<6>@bots.attendpro.appcentrik.in` + password, like the
-  LathePro and orders bots; sent as HTTP Basic) are stored as
-  `bot_logins/{sha256(email)}` `{biz}` + `businesses/{biz}/bots/{sha256(email+"\n"+password)}`
-  `{name, email, kind:'login', active}`. Older bot keys (`apb.<bizId>.<secret>`, SHA-256 at
+  LathePro and orders bots; sent as HTTP Basic) are stored only inside the shop, at
+  `businesses/{biz}/bots/{sha256(email+"\n"+password)}` `{name, email, kind:'login', active}`:
+  the live Firestore rules refuse writes outside `businesses/…` (they are NOT fully open,
+  and the emulator tests don't apply them). The Worker finds the shop by looking in each
+  one on first sign-in, then remembers it. Older bot keys (`apb.<bizId>.<secret>`, SHA-256 at
   `businesses/{biz}/bots/{hash}`) still work. Both reach only their own business, can't add
   staff or run notifications; edits carry `lastApiEdit.by: "bot:<name>"`. Made in
   Settings → AI Assistant Access (`renderBots`, `createBotLogin`, `toggleBotKey`, `deleteBotKey`).
-- `mcp/` — AttendPro MCP server for Hermes (v1.32.0), like the orders and LathePro ones:
+- `mcp/` — AttendPro MCP server for Hermes (v1.32.1), like the orders and LathePro ones:
   Node 20+, `@modelcontextprotocol/sdk`, `zod`; `server.js` (tools: today, list_staff,
   attendance, day_record, fix_punch, remove_session, autofix_double_taps, payroll,
   salary_slip, give_advance, requests), `lib/api.js` (calls the Worker with the bot login, `ATTENDPRO_EMAIL` / `ATTENDPRO_PASSWORD`),

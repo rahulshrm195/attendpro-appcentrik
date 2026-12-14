@@ -421,7 +421,6 @@ async function callAs(method, path, auth, body) {
 
 test('bot logins: right email + password only, own business only, switch-off works', async () => {
   await db.commit([
-    { set: `bot_logins/${await sha(LOGIN)}`, data: { biz: 'B1' } },
     { set: `${B}/bots/${await sha(LOGIN + '\n' + PASS)}`, data: { name: 'attendpro', email: LOGIN, active: true } },
   ]);
   const me = await callAs('GET', '/me', basic(LOGIN, PASS));
@@ -437,6 +436,19 @@ test('bot logins: right email + password only, own business only, switch-off wor
   assert.equal((await callAs('POST', '/biz/B1/staff', basic(LOGIN, PASS), { name: 'X', username: 'xx', pin: '1234' })).status, 403);
   await db.commit([{ set: `${B}/bots/${await sha(LOGIN + '\n' + PASS)}`, data: { name: 'attendpro', email: LOGIN, active: false } }]);
   assert.equal((await callAs('GET', '/me', basic(LOGIN, PASS))).status, 401);
+});
+
+test('bot login is found in whichever shop it was made in (no lookup record needed)', async () => {
+  const E2 = 'payroll-ab23cd@bots.attendpro.appcentrik.in', P2 = 'Other' + 'p9'.repeat(8);
+  await db.commit([
+    { set: `businesses/B2/bots/${await sha(E2 + '\n' + P2)}`, data: { name: 'payroll', email: E2, active: true } },
+  ]);
+  const me = await callAs('GET', '/me', basic(E2, P2));
+  assert.equal(me.status, 200);
+  assert.equal(me.body.business.id, 'B2');
+  assert.equal((await callAs('GET', '/biz/B1/staff', basic(E2, P2))).status, 403);
+  // the same password with another bot's email is refused
+  assert.equal((await callAs('GET', '/me', basic(LOGIN, P2))).status, 401);
 });
 
 test('bot edits and advances are marked with the bot name', async () => {
