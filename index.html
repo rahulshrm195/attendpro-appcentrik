@@ -26,6 +26,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/fireba
 import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
          collection, addDoc, getDocs, query, where, orderBy, onSnapshot, limit,
          serverTimestamp, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getAuth, signInWithCustomToken, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
 // Salary maths: one copy, shared with the API (worker/) so the app and the Hermes bot always agree
 import { calcPayroll, cfgForMonth, salaryCfgFor, salaryOnly, SAL_KEYS, defaultSalaryCfg, calcAutoStdHoursFromCfg } from "./shared/payroll.js";
 
@@ -42,6 +43,85 @@ const firebaseConfig = {
 
 const app  = initializeApp(firebaseConfig);
 const db   = getFirestore(app);
+const auth = getAuth(app);
+
+// ─────────────────────────────────────────────
+//  SIGN-IN (security update, v1.34.0)
+//  Logins are checked by the AttendPro API (worker/src/auth.js), never on the phone.
+//  A login returns a Firebase custom token (claims: role owner|staff|kiosk|superadmin,
+//  biz, sid) and an API session for the kiosk PIN checks. Firebase keeps the sign-in
+//  on the device; the database rules (step 4) will use the claims.
+//  authClaims = who this device is signed in as (null = nobody). The last claims are
+//  also kept in localStorage so a phone that opens offline still knows who it is.
+// ─────────────────────────────────────────────
+let authUser=null, authClaims=null;
+const AUTH_API='https://attendpro-api.rahulshrm195.workers.dev';
+async function claimsOf(u){
+  if(!u)return null;
+  try{
+    const c=(await u.getIdTokenResult()).claims;
+    const keep={role:c.role,biz:c.biz||null,sid:c.sid||null,uid:u.uid};
+    localStorage.setItem('ap_auth_claims',JSON.stringify(keep));
+    return keep;
+  }catch(e){ // offline with an expired token: use the last known claims for this user
+    try{const k=JSON.parse(localStorage.getItem('ap_auth_claims')||'null');return k&&k.uid===u.uid?k:null;}catch(_){return null;}
+  }
+}
+const authReady=new Promise(function(res){
+  let first=true;
+  onAuthStateChanged(auth,async function(u){
+    authUser=u;authClaims=await claimsOf(u);
+    if(first){first=false;res();}
+  });
+});
+function signedInAs(role,bizId,sid){
+  return !!(authClaims&&authClaims.role===role&&(!bizId||authClaims.biz===bizId)&&(!sid||authClaims.sid===sid));
+}
+async function authPost(path,body,useSession){
+  const headers={'Content-Type':'application/json'};
+  const sess=localStorage.getItem('ap_api_session');
+  if(useSession&&sess)headers.Authorization='Bearer '+sess;
+  let r;
+  try{r=await fetch(AUTH_API+'/auth/'+path,{method:'POST',headers,body:JSON.stringify(body)});}
+  catch(e){const err=new Error('No internet connection — please try again');err.offline=true;throw err;}
+  const d=await r.json().catch(function(){return {};});
+  if(!r.ok){const err=new Error((d.error&&d.error.message)||'Sign-in failed');err.status=r.status;throw err;}
+  return d;
+}
+// Log in through the API, then sign this device in to Firebase
+async function apiLogin(path,body){
+  const d=await authPost(path,body);
+  if(authUser){try{await signOut(auth);}catch(e){}}
+  const cred=await signInWithCustomToken(auth,d.token);
+  authUser=cred.user;authClaims=await claimsOf(cred.user);
+  localStorage.setItem('ap_api_session',d.session);
+  registerDevice();
+  return d;
+}
+async function appSignOut(){
+  localStorage.removeItem('ap_api_session');localStorage.removeItem('ap_auth_claims');
+  authClaims=null;authUser=null;
+  try{await signOut(auth);}catch(e){}
+}
+// Each signed-in device notes itself (super admin → devices), at most once an hour
+function deviceId(){
+  let d=localStorage.getItem('ap_device_id');
+  if(!d){d='dev_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10);localStorage.setItem('ap_device_id',d);}
+  return d;
+}
+async function registerDevice(force){
+  try{
+    if(!authClaims||!authClaims.biz)return;
+    const last=+localStorage.getItem('ap_device_seen')||0;
+    if(!force&&Date.now()-last<3600*1000&&localStorage.getItem('ap_device_role')===authClaims.role+':'+(authClaims.sid||''))return;
+    const ua=navigator.userAgent||'';
+    const kind=/iPhone|iPad/.test(ua)?'iPhone/iPad':/Android/.test(ua)?'Android':/Mac/.test(ua)?'Mac':/Windows/.test(ua)?'Windows':'Device';
+    await setDoc(doc(db,`businesses/${authClaims.biz}/devices/${deviceId()}`),
+      {role:authClaims.role,staffId:authClaims.sid||null,kind,app:APP_VERSION,lastSeen:Date.now(),_updatedAt:serverTimestamp()},{merge:true});
+    localStorage.setItem('ap_device_seen',String(Date.now()));
+    localStorage.setItem('ap_device_role',authClaims.role+':'+(authClaims.sid||''));
+  }catch(e){}
+}
 
 // ─────────────────────────────────────────────
 //  STORAGE LAYER
@@ -51,7 +131,7 @@ const db   = getFirestore(app);
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.33.0';
+const APP_VERSION = 'v1.34.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -299,6 +379,7 @@ const saveSession = (v)=>ls.set('ap_session',v);
 // ─────────────────────────────────────────────
 async function boot(){
   hideSplash();
+  await authReady; // who is signed in on this device (works offline too)
 
   // ── Super Admin route check ──
   if(window.location.search==='?superadmin'){
@@ -309,6 +390,15 @@ async function boot(){
   // ── Kiosk session restore — check before anything else ──
   var kSess=localStorage.getItem('ap_kiosk_session');
   if(kSess){
+    // Security update: a kiosk must be signed in through the API (once, after updating)
+    var kData0=null;try{kData0=JSON.parse(kSess);}catch(e){}
+    if(!kData0||!signedInAs('kiosk',kData0.bizId)||!localStorage.getItem('ap_api_session')){
+      ['ap_kiosk_session','ap_kiosk_biz_cache','ap_kiosk_staff_cache','ap_kiosk_settings_cache'].forEach(function(k){localStorage.removeItem(k);});
+      showScreen('screen-kiosk-login');
+      toast('Security update: enter the company code and kiosk PIN once more');
+      return;
+    }
+    registerDevice();
     try{
       var kData=JSON.parse(kSess);
       ksBizId=kData.bizId;
@@ -351,6 +441,22 @@ async function boot(){
 
   // If we have a cached BIZ_ID, load directly
   if(BIZ_ID){
+    // Security update: data loads only when this device is signed in to this shop.
+    // Signed out (or an old-style login from before the update) → login screen, from the saved name.
+    let reSignIn=false;
+    if(localStorage.getItem('ap_owner_session')==='1'&&!signedInAs('owner',BIZ_ID)){localStorage.removeItem('ap_owner_session');reSignIn=true;}
+    const sess0=session();
+    if(sess0&&sess0.staffId&&!signedInAs('staff',BIZ_ID,sess0.staffId)){saveSession(null);reSignIn=true;}
+    if(!signedInAs('owner',BIZ_ID)&&!signedInAs('staff',BIZ_ID)){
+      biz=(ls.get('ap_cache_biz',null)===BIZ_ID&&ls.get('ap_biz_cache',null))||ls.get('ap_biz_cache',null)||{};
+      staffArr=ls.get('ap_staff_cache',[]);
+      settings=ls.get('ap_settings_cache',{punchInTime:'10:00'});
+      document.getElementById('login-biz-name').textContent=biz.name||'AttendPro';
+      showScreen('screen-login');
+      if(reSignIn)toast('Security update: please sign in once more');
+      return;
+    }
+    registerDevice();
     // Business, settings and staff are fetched together. If this device already
     // has them saved for this business, the app opens from that copy at once and
     // the fresh copy replaces it in the background.
@@ -424,6 +530,15 @@ async function boot(){
   showScreen('screen-landing');
 }
 
+// Signed in: load the shop, its settings and staff (fresh), and keep a copy on the phone
+async function loadSignedInBiz(bizId){
+  BIZ_ID=bizId;localStorage.setItem('ap_biz_id',bizId);
+  const [b,sett,st]=await Promise.all([fbGet(p.biz()),fbGet(p.settings()),fbList(p.staff())]);
+  if(!b)throw new Error('Business not found');
+  biz=b;if(sett)settings=sett;staffArr=st;
+  ls.set('ap_biz_cache',biz);ls.set('ap_staff_cache',staffArr);ls.set('ap_settings_cache',settings);ls.set('ap_cache_biz',bizId);
+  return b;
+}
 // After the app opened from the saved copy: show the fresh business, settings and staff.
 function bootRefreshed(){
   const t=document.getElementById('owner-biz-title');if(t&&biz)t.textContent=biz.name;
@@ -489,10 +604,10 @@ window.completeSetup = async function(){
 window.submitUsername = function(){
   const u = v('login-username').toLowerCase();
   if(!u) return toast('Enter username',true);
-  const s = staffArr.find(x=>x.username?.toLowerCase()===u&&x.active);
-  if(!s) return toast('Username not found',true);
-  pinTempStaff=s;
-  document.getElementById('pin-hi').textContent='Hi '+s.name+'!';
+  // The PIN (and whether the username exists) is checked by the API, not on the phone
+  const s = staffArr.find(x=>x.username?.toLowerCase()===u);
+  pinTempStaff={username:u,name:s?s.name:u};
+  document.getElementById('pin-hi').textContent='Hi '+pinTempStaff.name+'!';
   pinBuf=''; updateDots();
   document.getElementById('login-step-user').style.display='none';
   document.getElementById('login-step-pin').style.display='block';
@@ -506,9 +621,19 @@ window.backToUser=function(){
 window.pinKey=function(k){if(pinBuf.length>=4)return;pinBuf+=k;updateDots();if(pinBuf.length===4)setTimeout(checkPin,120);};
 window.pinDel=function(){pinBuf=pinBuf.slice(0,-1);updateDots();};
 function updateDots(){for(let i=0;i<4;i++)document.getElementById('pd'+i).classList.toggle('on',i<pinBuf.length);}
-function checkPin(){
-  if(pinBuf===String(pinTempStaff.pin)){
-    currentStaff=pinTempStaff;
+async function checkPin(){
+  const tryPin=pinBuf,who=pinTempStaff;
+  let d=null,err=null;
+  setLoading(true,'Checking…');
+  try{
+    d=await apiLogin('staff',{bizId:BIZ_ID,username:who.username,pin:tryPin});
+    await loadSignedInBiz(BIZ_ID);
+  }catch(e){err=e;}
+  setLoading(false);
+  const me=d&&staffArr.find(x=>x.id===d.staffId);
+  if(!err&&!me)err=new Error('Username not found');
+  if(!err){
+    currentStaff=me;
     saveSession({staffId:currentStaff.id});
     document.getElementById('login-username').value='';
     document.getElementById('login-step-pin').style.display='none';
@@ -518,7 +643,7 @@ function checkPin(){
   } else {
     document.getElementById('pin-grid').classList.add('pin-shake');
     setTimeout(()=>document.getElementById('pin-grid').classList.remove('pin-shake'),400);
-    pinBuf='';updateDots();toast('Wrong PIN',true);
+    pinBuf='';updateDots();toast(err.message||'Wrong PIN',true);
   }
 }
 
@@ -584,7 +709,7 @@ async function renderStaffStatus(){
 
 window.staffLogout=function(){
   stopQR();stopCamera();
-  saveSession(null);currentStaff=null;pinBuf='';
+  saveSession(null);currentStaff=null;pinBuf='';appSignOut();
   document.getElementById('login-username').value='';
   document.getElementById('login-biz-name').textContent=biz.name;
   showScreen('screen-login');
@@ -951,10 +1076,24 @@ window.backToStaffLogin=function(){
 };
 let _inboxListener=null; // real-time listener handle
 
-window.ownerLogin=function(){
+window.ownerLogin=async function(){
   const u=v('owner-user-inp').toLowerCase(),pw=v('owner-pass-inp');
-  if(biz.archived){return toast('This account has been deactivated. Contact AppCentrik support.',true);}
-  if(u===biz.ownerUser&&pw===biz.ownerPass){
+  if(!u||!pw)return toast('Enter username and password',true);
+  setLoading(true,'Signing in…');
+  try{
+    await apiLogin('owner',{username:u,password:pw,bizId:BIZ_ID});
+    await loadSignedInBiz(BIZ_ID);
+  }catch(e){
+    setLoading(false);
+    document.getElementById('owner-pass-inp').value='';
+    return toast(e.message||'Wrong credentials',true);
+  }
+  setLoading(false);
+  document.getElementById('owner-pass-inp').value='';
+  openOwnerPanel();
+};
+function openOwnerPanel(){
+  {
     document.getElementById('owner-login-wrap').style.display='none';
     document.getElementById('owner-panel-wrap').style.display='block';
     document.getElementById('owner-biz-title').textContent=biz.name;
@@ -977,9 +1116,10 @@ window.ownerLogin=function(){
       if(inboxPage?.classList.contains('active')) renderInbox();
         deskPing();
     });
-  }else{toast('Wrong credentials',true);document.getElementById('owner-pass-inp').value='';}
-};
+  }
+}
 window.ownerLogout=function(){
+  appSignOut();
   document.getElementById('owner-panel-wrap').style.display='none';
   if(_inboxListener){_inboxListener();_inboxListener=null;}
   // Full clear — so user can switch to any business
@@ -3520,11 +3660,9 @@ window.saLogin=async function(){
   if(!pass)return toast('Enter password',true);
   setLoading(true,'Verifying…');
   try{
-    // Read password from Firestore meta collection
-    var snap=await getDoc(doc(db,'meta',SA_PASS_DOC));
-    if(!snap.exists()){setLoading(false);return toast('Super admin not configured',true);}
-    var cfg=snap.data();
-    if(cfg.password!==pass){setLoading(false);document.getElementById('sa-pass').value='';return toast('Wrong password',true);}
+    // Checked by the API (security update)
+    try{await apiLogin('superadmin',{password:pass});}
+    catch(e){setLoading(false);document.getElementById('sa-pass').value='';return toast(e.message||'Wrong password',true);}
     // Access granted
     sessionStorage.setItem('sa_auth','1');
     document.getElementById('sa-login-wrap').style.display='none';
@@ -3535,7 +3673,7 @@ window.saLogin=async function(){
 };
 
 window.saLogout=function(){
-  sessionStorage.removeItem('sa_auth');
+  sessionStorage.removeItem('sa_auth');appSignOut();
   document.getElementById('sa-login-wrap').style.display='block';
   document.getElementById('sa-dashboard-wrap').style.display='none';
   document.getElementById('sa-pass').value='';
@@ -3562,6 +3700,18 @@ window.saRestoreBiz=async function(bizId,bizName){
   }catch(e){toast('Error: '+e.message,true);}
   setLoading(false);
 };
+
+// Which devices have signed in through the new logins (security update): owner / staff / kiosk
+function saDevicesHtml(list){
+  if(!list.length)return '<div style="margin-top:6px;font-size:11px;color:var(--red);">🔐 No device signed in since the security update</div>';
+  var by={owner:[],staff:[],kiosk:[]};
+  list.forEach(function(d){if(by[d.role])by[d.role].push(d);});
+  var ago=function(t){var m=Math.round((Date.now()-(t||0))/60000);return m<60?m+'m ago':m<1440?Math.round(m/60)+'h ago':Math.round(m/1440)+'d ago';};
+  var part=function(k,label){var L=by[k];if(!L.length)return '<span style="color:var(--muted);">'+label+' 0</span>';
+    var last=Math.max.apply(null,L.map(function(d){return d.lastSeen||0;}));
+    return '<strong style="color:var(--green);">'+label+' '+L.length+'</strong> <span style="color:var(--muted);">('+ago(last)+')</span>';};
+  return '<div style="margin-top:6px;font-size:11px;">🔐 Signed in since update: '+part('owner','Owner')+' · '+part('staff','Staff')+' · '+part('kiosk','Kiosk')+'</div>';
+}
 
 window.saLoadDashboard=async function(){
   try{
@@ -3594,6 +3744,12 @@ window.saLoadDashboard=async function(){
           if(s.empty)return null;
           return s.docs[0].data().date||null;
         }).catch(function(){return null;});
+    }));
+
+    // Devices signed in since the security update (each signed-in device records itself)
+    var deviceLists=await Promise.all(bizList.map(function(b){
+      return getDocs(collection(db,'businesses',b.id,'devices'))
+        .then(function(s){var L=[];s.forEach(function(d){L.push(d.data());});return L;}).catch(function(){return [];});
     }));
 
     var totalStaff=staffCounts.reduce(function(a,b){return a+b;},0);
@@ -3638,6 +3794,7 @@ window.saLoadDashboard=async function(){
           +'<div style="background:var(--s1);border-radius:8px;padding:8px;text-align:center;"><div style="font-size:11px;font-weight:700;color:var(--muted);">'+joined+'</div><div style="font-size:10px;color:var(--muted);">Joined</div></div>'
           +'</div>'
           +'<div style="margin-top:8px;font-size:11px;color:var(--muted);">'+activityHtml+'</div>'
+          +saDevicesHtml(deviceLists[bizList.indexOf(b)]||[])
           +'</div>';
       }
 
@@ -3673,12 +3830,12 @@ window.kioskLogin=async function(){
   if(!pin)return toast('Enter kiosk PIN',true);
   setLoading(true,'Connecting…');
   try{
-    var allBiz=await fbList('businesses');
-    var match=allBiz.find(function(b){return b.companyCode===code;});
-    if(!match){setLoading(false);return toast('Company code not found',true);}
-    if(!match.kioskPin){setLoading(false);return toast('Kiosk PIN not set — ask owner to set it in Settings',true);}
-    if(match.kioskPin!==pin){setLoading(false);return toast('Wrong Kiosk PIN',true);}
-    ksBizId=match.id;ksBiz=match;
+    var d;
+    try{d=await apiLogin('kiosk',{companyCode:code,pin:pin});}
+    catch(e){setLoading(false);return toast(e.message||'Wrong Kiosk PIN',true);}
+    localStorage.setItem('ap_kiosk_pinlen',String(d.kioskPinLength||4));
+    var match=await fbGet('businesses/'+d.business.id).catch(function(){return null;})||d.business;
+    ksBizId=d.business.id;ksBiz=match;
     var origBizId=BIZ_ID;BIZ_ID=ksBizId;
     var sett=await fbGet(p.settings()).catch(function(){return null;});
     if(sett)ksSettings=sett;
@@ -3698,6 +3855,14 @@ window.kioskLogin=async function(){
   }catch(e){setLoading(false);toast('Error: '+e.message,true);}
 };
 
+function ksSignedOut(){
+  ['ap_kiosk_session','ap_kiosk_biz_cache','ap_kiosk_staff_cache','ap_kiosk_settings_cache','ap_kiosk_pinlen'].forEach(function(k){localStorage.removeItem(k);});
+  appSignOut();
+  try{ksStopCamera();}catch(e){}
+  ksBiz=null;ksBizId=null;ksStaffArr=[];ksSettings={};
+  showScreen('screen-kiosk-login');
+  toast('This kiosk needs to be signed in again — enter the company code and kiosk PIN',true);
+}
 window.saveKioskPin=async function(){
   var pin=v('set-kiosk-pin');
   if(!pin||pin.length<4)return toast('PIN must be at least 4 digits',true);
@@ -3812,15 +3977,22 @@ function ksUpdateDots(){
   }
 }
 
-function ksVerifyPin(){
+async function ksVerifyPin(){
   var s=ksSelectedStaff;if(!s)return;
-  if(ksPinEntry===s.pin){
+  var ok=false,msg='Wrong PIN. Try again.';
+  try{await authPost('verify-pin',{staffId:s.id,pin:ksPinEntry},true);ok=true;}
+  catch(e){
+    msg=e.message||msg;
+    if(e.status===401&&/sign in again/i.test(msg)){ksSignedOut();return;}
+  }
+  if(ksSelectedStaff!==s)return;
+  if(ok){
     document.getElementById('ks-pin-error').textContent='';
     if(ksMode==='leave')ksOpenLeaveForm();
     else ksOpenCamera();
   } else {
     for(var i=0;i<4;i++){var dot=document.getElementById('ks-kd'+i);if(dot){dot.classList.remove('filled');dot.classList.add('error');}}
-    document.getElementById('ks-pin-error').textContent='Wrong PIN. Try again.';
+    document.getElementById('ks-pin-error').textContent=msg;
     ksPinEntry='';
     setTimeout(function(){
       for(var i=0;i<4;i++){var dot=document.getElementById('ks-kd'+i);if(dot)dot.classList.remove('error');}
@@ -3876,7 +4048,7 @@ window.ksExitKey=function(digit){
   ksExitPin+=digit;
   ksExitUpdateDots();
   // Auto verify when enough digits entered (match pin length)
-  var expectedLen=ksBiz&&ksBiz.kioskPin?ksBiz.kioskPin.length:4;
+  var expectedLen=+localStorage.getItem('ap_kiosk_pinlen')||4;
   if(ksExitPin.length>=expectedLen) ksVerifyExit();
 };
 window.ksExitBackspace=function(){
@@ -3892,9 +4064,12 @@ function ksExitUpdateDots(){
     if(i<ksExitPin.length)dot.classList.add('filled');
   }
 }
-function ksVerifyExit(){
-  var correctPin=ksBiz&&ksBiz.kioskPin?ksBiz.kioskPin:'';
-  if(ksExitPin===correctPin){
+async function ksVerifyExit(){
+  var ok=false;
+  try{await authPost('kiosk-exit',{pin:ksExitPin},true);ok=true;}
+  catch(e){if(e.status===401&&/sign in again/i.test(e.message||'')){ksSignedOut();return;}if(e.offline)toast(e.message,true);}
+  if(ok){
+    appSignOut();localStorage.removeItem('ap_kiosk_pinlen');
     // Clear kiosk session and go to landing
     localStorage.removeItem('ap_kiosk_session');
     localStorage.removeItem('ap_kiosk_biz_cache');
@@ -4560,25 +4735,18 @@ window.staffConnect = async function(){
   if(!code||code.length<4) return toast('Enter your company code',true);
   setLoading(true,'Finding your company…');
   try{
-    const allBiz = await fbList('businesses');
-    const match  = allBiz.find(b => b.companyCode === code);
-    if(!match){
-      setLoading(false);
-      return toast('Company code not found — check with your employer',true);
-    }
+    const match = (await authPost('company',{companyCode:code})).business;
     if(match.archived){
       setLoading(false);
       return toast('This company account has been deactivated. Contact your employer.',true);
     }
+    if(authClaims&&authClaims.biz!==match.id)await appSignOut();
     BIZ_ID = match.id;
     localStorage.setItem('ap_biz_id', BIZ_ID);
     biz      = match;
-    const sett = await fbGet(p.settings());
-    if(sett) settings = sett;
-    staffArr = await fbList(p.staff());
-    ls.set('ap_biz_cache', biz);
+    staffArr = [];
+    ls.set('ap_biz_cache', biz);ls.set('ap_cache_biz', BIZ_ID);
     ls.set('ap_staff_cache', staffArr);
-    ls.set('ap_settings_cache', settings);
     setLoading(false);
     toast('✓ Connected to '+biz.name+'!');
     document.getElementById('login-biz-name').textContent = biz.name;
@@ -4593,31 +4761,19 @@ window.deviceLogin = async function(){
   const u  = document.getElementById('device-owner-user')?.value.trim().toLowerCase();
   const pw = document.getElementById('device-owner-pass')?.value;
   if(!u||!pw) return toast('Enter username and password', true);
-  setLoading(true,'Finding your business…');
+  setLoading(true,'Signing in…');
   try {
-    const allBiz = await fbList('businesses');
-    const match  = allBiz.find(b => b.ownerUser===u && b.ownerPass===pw);
-    if(!match){
-      setLoading(false);
-      return toast('Username or password incorrect', true);
-    }
-    BIZ_ID = match.id;
-    localStorage.setItem('ap_biz_id', BIZ_ID);
-    biz      = match;
-    const sett = await fbGet(p.settings());
-    if(sett) settings = sett;
-    staffArr = await fbList(p.staff());
-    ls.set('ap_biz_cache', biz);
-    ls.set('ap_staff_cache', staffArr);
-    ls.set('ap_settings_cache', settings);
+    const d = await apiLogin('owner',{username:u,password:pw});
+    await loadSignedInBiz(d.business.id);
     setLoading(false);
     toast('✓ Device connected!');
-    // Go straight to login screen
+    // Signed in as the owner: straight to the owner panel
     document.getElementById('login-biz-name').textContent = biz.name;
-    showScreen('screen-login');
+    showScreen('screen-owner');
+    openOwnerPanel();
   } catch(e){
     setLoading(false);
-    toast('Error: '+e.message, true);
+    toast(e.message||'Username or password incorrect', true);
   }
 };
 
@@ -6034,7 +6190,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div style="font-family:var(--fh);font-size:28px;font-weight:800;letter-spacing:-1px;margin-bottom:8px;">Manage your staff<br><span style="background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;">the smart way</span></div>
     <div style="color:var(--muted);font-size:14px;line-height:1.6;max-width:320px;margin:0 auto 14px;">Attendance, payroll, leaves & advances — all in one place. Built for small businesses.</div>
-    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.33.0</span>
+    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.34.0</span>
   </div>
   <div class="feature-grid">
     <div class="feature-card"><div class="feature-icon">👁️</div><div class="feature-title">Selfie Proof</div><div class="feature-desc">Anti-proxy attendance with photo verification</div></div>
@@ -7103,7 +7259,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.33.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.34.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7111,11 +7267,22 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.34.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.34.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔐</span><span>Security update: passwords and PINs are now checked by the AttendPro server, not on the phone. Every phone and kiosk signs in once more after this update</span></div>
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>10 wrong tries lock a login for 15 minutes</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.33.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.33.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>The app and the AI assistant (Hermes) now work out salaries with exactly the same calculation, so their numbers always match — same rounding, same salary history, same incentives</span></div>

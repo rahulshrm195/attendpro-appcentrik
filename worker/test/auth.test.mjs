@@ -105,6 +105,7 @@ test('kiosk login, staff PIN check on the kiosk, kiosk exit', async () => {
   const r = await post('/auth/kiosk', { companyCode: 'SRSHOES01', pin: '4321' });
   assert.equal(r.status, 200);
   assert.deepEqual(jwt(r.body.token)[1].claims, { role: 'kiosk', biz: 'A1' });
+  assert.equal(r.body.kioskPinLength, 4);
   const s = r.body.session;
   assert.equal((await post('/auth/verify-pin', { staffId: 'K1', pin: '1111' }, s)).status, 200);
   assert.equal((await post('/auth/verify-pin', { staffId: 'K1', pin: '0000' }, s)).status, 401);

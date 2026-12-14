@@ -62,10 +62,15 @@
   details and emails are exposed. Plan, in order (no shop may get locked out):
   1. ✅ Logins via the API (`worker/src/auth.js`, `/auth/*`): Firebase custom tokens +
      API sessions, wrong-try limit. Old logins still work.
-  2. App signs in through `/auth/*` + `signInWithCustomToken`; kiosk staff-PIN and exit
-     checks via `/auth/verify-pin`, `/auth/kiosk-exit`; staff connect via `/auth/company`
-     (no more listing all businesses). Every device signs in once more (owner agreed?
-     ask before shipping). Add a "devices switched" count in super admin.
+  2. ✅ v1.34.0: the app signs in through `/auth/*` + `signInWithCustomToken`
+     (`apiLogin`, `authPost`, `signedInAs`, `appSignOut` in index.html); kiosk staff-PIN
+     and exit via `/auth/verify-pin`, `/auth/kiosk-exit`; staff connect via
+     `/auth/company`; signed-out devices show the login screen without database reads.
+     Old-style sessions sign in once more (owner agreed). Each signed-in device writes
+     `businesses/{biz}/devices/{id}`; super admin shows them per shop.
+     Still plain text in step 2 (fix in step 3): owner password change, staff PIN change,
+     kiosk PIN save, new-business setup (`completeSetup` writes the business doc while
+     signed out — step 4 needs an API route for it).
   3. Move passwords/PINs to hashes in `businesses/{biz}/private/secrets` and
      `staff_secrets/{sid}` (+ `meta_private/superadmin`), delete the plain text; password /
      PIN changes go through the API.
