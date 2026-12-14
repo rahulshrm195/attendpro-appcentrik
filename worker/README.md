@@ -147,8 +147,8 @@ No API key; the browser calls them directly (CORS). All are `POST` with a JSON b
 | `/auth/kiosk-exit` | `{pin}` + kiosk session | is the kiosk PIN right |
 
 A login answers `{role, token, session, business?, staffId?}`: `token` is a Firebase custom
-token (claims `role`, `biz`, `sid`) for `signInWithCustomToken`; `session` (`aps.…`, 12 h)
-goes in `Authorization: Bearer` for the session routes. 10 wrong tries lock that account
+token (claims `role`, `biz`, `sid`) for `signInWithCustomToken`; `session` (`aps.…`)
+goes in `Authorization: Bearer` for the session routes (180 days; a kiosk login also returns `kioskPinLength`). 10 wrong tries lock that account
 for 15 minutes (`auth_limits/`). Passwords / PINs come from `businesses/{biz}/private/secrets`
 and `businesses/{biz}/staff_secrets/{sid}` (PBKDF2 hashes) when present, else the old
 plain-text fields. Needs Firebase Authentication switched on (done 2026-12-14).

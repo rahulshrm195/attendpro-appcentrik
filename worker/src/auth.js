@@ -11,7 +11,7 @@
 // A login answers {token, session, role, ...}:
 //   token   — a Firebase custom token: the app signs in to Firebase with it, and the
 //             database rules (step 4) let it reach only its own shop, per role.
-//   session — "aps.<payload>.<hmac>", 12 hours, for the API's own checks (verify-pin …).
+//   session — "aps.<payload>.<hmac>", 180 days, for the API's own checks (verify-pin …).
 // Passwords and PINs: read from businesses/{biz}/private/secrets and
 // businesses/{biz}/staff_secrets/{sid} (hashed, step 3) when there, else from the old
 // plain-text fields. Wrong guesses are limited per account (auth_limits/{hash}).
@@ -26,7 +26,7 @@ const CORS = {
 };
 const MAX_FAILS = 10;               // wrong tries per account …
 const LOCK_SECS = 15 * 60;          // … then wait this long
-const SESSION_SECS = 12 * 3600;
+const SESSION_SECS = 180 * 24 * 3600; // kiosks stay signed in for months; signing out ends it
 const TOKEN_AUD = 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit';
 
 export class AuthError extends Error {
@@ -128,7 +128,9 @@ async function kioskLogin(ctx) {
   if (!secrets.kioskPin && !b.data.kioskPin) throw new AuthError(409, 'not_set', 'Kiosk PIN not set — ask the owner to set it in Settings');
   if (await secretMatches(pin, secrets.kioskPin, b.data.kioskPin)) {
     await clearLimit(ctx, key);
-    return grant(ctx, { role: 'kiosk', biz: b.id }, { business: publicBiz(b) });
+    // The exit keypad needs the PIN's length (not the PIN)
+    const len = secrets.kioskPinLength || String(b.data.kioskPin || '').length || 4;
+    return grant(ctx, { role: 'kiosk', biz: b.id }, { business: publicBiz(b), kioskPinLength: len });
   }
   await fail(ctx, key);
   throw wrong('Wrong Kiosk PIN');
