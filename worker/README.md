@@ -229,10 +229,10 @@ The advance, the ledger balance and the ledger log entry are saved together
 ## Development
 
 ```bash
-npm test     # starts the Firestore emulator and runs test/api.test.mjs (needs Java)
+npm test     # pay-rule tests, then the Firestore emulator + test/api.test.mjs (needs Java 21+)
 npm run dev  # local Worker; put API_KEY, FIRESTORE_EMULATOR_HOST etc. in .dev.vars
 ```
 
-The payroll logic in `src/payroll.js` is a port of the app's Payroll tab
-(`index.html`). If the pay rules change in the app, change them here too —
-the payroll test pins the expected numbers.
+The salary calculation is `../shared/payroll.js`, the same file the app imports,
+so the API and the app can't disagree. Change pay rules there only;
+`test/payroll.test.mjs` checks each rule.

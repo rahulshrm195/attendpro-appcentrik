@@ -6,7 +6,7 @@
 //  • Background sync ready (future)
 // ═══════════════════════════════════════════════
 
-const CACHE_NAME    = 'attendpro-v1.32.1';
+const CACHE_NAME    = 'attendpro-v1.33.0';
 const OFFLINE_URL   = './index.html';
 
 // Files to cache on install
@@ -14,7 +14,8 @@ const PRECACHE = [
   './index.html',
   './manifest.json',
   './icon-192.png',
-  './icon-512.png'
+  './icon-512.png',
+  './shared/payroll.js'
 ];
 
 // ── INSTALL: pre-cache app shell ──

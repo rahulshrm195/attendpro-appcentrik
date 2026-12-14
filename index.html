@@ -26,6 +26,8 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/fireba
 import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
          collection, addDoc, getDocs, query, where, orderBy, onSnapshot, limit,
          serverTimestamp, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+// Salary maths: one copy, shared with the API (worker/) so the app and the Hermes bot always agree
+import { calcPayroll, cfgForMonth, salaryCfgFor, salaryOnly, SAL_KEYS, defaultSalaryCfg, calcAutoStdHoursFromCfg } from "./shared/payroll.js";
 
 // ▼▼▼ PASTE YOUR FIREBASE CONFIG BELOW ▼▼▼
 const firebaseConfig = {
@@ -49,7 +51,7 @@ const db   = getFirestore(app);
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.32.1';
+const APP_VERSION = 'v1.33.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -1946,15 +1948,7 @@ window.exportAttendancePDF=async function(){
 //   history: [{from:'YYYY-MM'|null, ...settings}] — earlier settings, each used from its month
 //            until the next one starts (from:null = from the beginning)
 // salaryCfgFor() picks the settings for one month. Paid months use the copy saved with the payment.
-const SAL_KEYS=['base','weeklyOff','startTime','endTime','standardHours','minHours','otRateMode','otRate','showWoPay','lateRule','lateAmount','lateHalfAfter'];
-function salaryOnly(c){const o={};SAL_KEYS.forEach(k=>{if(c&&c[k]!==undefined)o[k]=c[k];});return o;}
-function salaryCfgFor(raw,mv){
-  raw=raw||defaultSalaryCfg();
-  if(!raw.from||!mv||mv>=raw.from)return raw;
-  const h=(raw.history||[]).filter(e=>!e.from||e.from<=mv).sort((a,b)=>(a.from||'').localeCompare(b.from||''));
-  const e=h.length?h[h.length-1]:(raw.history||[]).slice().sort((a,b)=>(a.from||'').localeCompare(b.from||''))[0];
-  return e?Object.assign(defaultSalaryCfg(),salaryOnly(e)):raw;
-}
+// (SAL_KEYS, salaryOnly, salaryCfgFor, defaultSalaryCfg, calcAutoStdHoursFromCfg are in shared/payroll.js)
 // The stored doc with its history (cached)
 async function getSalaryCfgRaw(sid){
   if(!getSalaryCfg._cache) getSalaryCfg._cache={};
@@ -1970,13 +1964,6 @@ async function getSalaryCfgRaw(sid){
 // Settings in force for a month (default: this month)
 async function getSalaryCfg(sid,mv){return salaryCfgFor(await getSalaryCfgRaw(sid),mv||curMonthKey());}
 window.clearSalaryCache=function(sid){if(getSalaryCfg._cache)delete getSalaryCfg._cache[sid];};
-function defaultSalaryCfg(){return {base:0,weeklyOff:-1,startTime:'10:00',endTime:'21:00',standardHours:0,minHours:1,otRateMode:'none',otRate:0,lateRule:'fixed',lateAmount:50,lateHalfAfter:3,showWoPay:false};}
-function calcAutoStdHoursFromCfg(cfg){
-  var s=(cfg.startTime||'10:00').split(':').map(Number);
-  var e=(cfg.endTime||'21:00').split(':').map(Number);
-  var mins=(e[0]*60+e[1])-(s[0]*60+s[1]);
-  return Math.max(1,Math.round(mins/60*2)/2);
-}
 
 async function populatePayrollDropdowns(){
   const active=staffArr.filter(s=>s.active);
@@ -2260,207 +2247,27 @@ window.printPayStatement=function(){
 
 // ── Salary for one staff + month ──
 // The phone Payroll tab and the computer salary sheet both use this, so the numbers can never differ.
-// opts: {incentive, advRecover (null = default), payRec (optional, already fetched), pre: {recs, marks, ledgers, advs} preloaded for many staff}
+// The maths itself is calcPayroll() in shared/payroll.js — the API (worker/) uses the same file.
+// opts: {incentive, advRecover (null = default), payRec (optional, already fetched), pre: {recs, marks, ledgers, advs, cfgs} preloaded for many staff}
 async function computePayroll(sid,mv,opts){
     opts=opts||{};const pre=opts.pre||{};
     const staff=staffArr.find(function(s){return s.id===sid;});if(!staff)return null;
     const year=parseInt(mv.split('-')[0]),month=parseInt(mv.split('-')[1])-1;
+    const prefix=year+'-'+pad(month+1);
     const rawCfg=pre.cfgs&&pre.cfgs[sid]?pre.cfgs[sid]:await getSalaryCfgRaw(sid);
     const payRec=opts.payRec!==undefined?opts.payRec:await fbGet(p.payment(sid,mv)).catch(()=>null);
-    // A paid month keeps the salary it was paid on; otherwise the settings in force that month
-    const cfg=payRec&&payRec.salaryCfg?Object.assign(defaultSalaryCfg(),payRec.salaryCfg):salaryCfgFor(rawCfg,mv);
-    const joiningDate=staff.joiningDate||null;
-    const prefix=year+'-'+pad(month+1);
     const recsAll=pre.recs?pre.recs.filter(function(r){return r.staffId===sid&&r.date&&r.date.startsWith(prefix);}):await fbList(p.recs(),where('staffId','==',sid),where('date','>=',prefix+'-01'),where('date','<=',prefix+'-31'));
     const recs={};recsAll.forEach(function(r){recs[r.staffId+'_'+r.date]=r;});
     const marksAll=pre.marks||await fbList(p.days());
     const marks={};marksAll.filter(function(m){return m.date&&m.date.startsWith(prefix);}).forEach(function(m){marks[m.date+(m.staffId?'_'+m.staffId:'')]=m;});
-    const dim=new Date(year,month+1,0).getDate();
-    const now=new Date(),isCur=(year===now.getFullYear()&&month===now.getMonth());
-    const isFuture=year>now.getFullYear()||(year===now.getFullYear()&&month>now.getMonth());
-    const upto=isFuture?0:isCur?now.getDate():dim;
-    const [startH,startM]=cfg.startTime.split(':').map(Number);
-    const [endH,endM]=cfg.endTime.split(':').map(Number);
-    const shiftMins=(endH*60+endM)-(startH*60+startM);
-    // Standard hours — owner can override, default = full shift
-    var stdHours=cfg.standardHours||calcAutoStdHoursFromCfg(cfg);
-    var stdMins=Math.round(stdHours*60);
-    var minMins=Math.round((cfg.minHours||1)*60); // min to count as present
-    // OT rate — resolve based on mode
-    // Rounding: amounts are worked out exactly and rounded once, at the gross (lines are split so they
-    // still add up to it). Months paid before this rule keep the old per-line rounding (calcV 1).
-    const exactCalc=!payRec||(payRec.calcV||1)>=2;
-    const RND=exactCalc?(x=>x):Math.round;
-    var otRatePerHour=0;
-    if(cfg.otRateMode==='auto') otRatePerHour=stdMins>0?RND(cfg.base/dim/stdHours):0;
-    else if(cfg.otRateMode==='manual') otRatePerHour=cfg.otRate||0;
-    else otRatePerHour=cfg.otRate||0; // legacy / none
-
-    var workDays=0,present=0,absent=0,late=0,offDays=0;
-    var totalWorkedMins=0,shortMins=0,shortDays=0,otMins=0;
-    var weeklyOffWorkedMins=0,weeklyOffWorked=0,weeklyOffPaidDays=0,paidLeaveDays=0,holidayDays=0;
-    const holidayPaid=settings.holidayPaid!==false;
-    // Day-by-day record of what was counted (for the salary statement); does not affect the totals
-    var dayLog=[];
-    const punchMins=function(r){if(!r)return 0;var ss=r.sessions&&r.sessions.length?r.sessions:[r];return ss.reduce(function(t,x){if(!x.outTime)return t;var a=x.inISO?new Date(x.inISO):null,b=x.outISO?new Date(x.outISO):null;if(a&&b&&!isNaN(a)&&!isNaN(b))return t+Math.max(0,Math.round((b-a)/60000));var[i1,i2]=parseTime12(x.inTime);var[o1,o2]=parseTime12(x.outTime);return t+Math.max(0,(o1*60+o2)-(i1*60+i2));},0);};
-
-    for(var i=1;i<=upto;i++){
-      const ds=year+'-'+pad(month+1)+'-'+pad(i);
-      if(joiningDate&&ds<joiningDate) continue;
-      const dow=new Date(year,month,i).getDay();
-      const mark=marks[ds]||(marks[ds+'_'+sid]);
-      const rec=recs[sid+'_'+ds];
-      // Today, still in progress: don't count it yet (not absent, not short)
-      if(isCur&&i===now.getDate()){
-        var openNow=rec&&(rec.sessions&&rec.sessions.length?rec.sessions.some(function(x){return !x.outTime;}):!rec.outTime);
-        if(!rec||openNow){dayLog.push({ds:ds,dow:dow,kind:'today',rec:rec});continue;}
-      }
-      // Weekly off
-      if(cfg.weeklyOff>=0&&dow==cfg.weeklyOff){
-        offDays++;
-        weeklyOffPaidDays++; // count every weekly off day (paid)
-        if(rec&&rec.inTime){
-          weeklyOffWorked++;
-          var wMins=rec.workedMins||0;
-          if(!wMins&&rec.outTime){var[wo,wom]=parseTime12(rec.outTime);var[wi,wim]=parseTime12(rec.inTime);wMins=Math.max(0,(wo*60+wom)-(wi*60+wim));}
-          weeklyOffWorkedMins+=wMins;
-        }
-        dayLog.push({ds:ds,dow:dow,kind:'wo',rec:rec,mins:rec&&rec.inTime?wMins:0,punch:punchMins(rec)});
-        continue;
-      }
-      if(mark&&(mark.type==='holiday'||mark.type==='leave')){
-        // Half-day / custom-hours leave on a day they also worked: the worked
-        // hours still count (falls through below); paid half-day adds ½ day.
-        var partLeave=mark.type==='leave'&&(mark.leaveType==='half'||mark.leaveType==='custom');
-        if(!(partLeave&&rec&&rec.inTime)){
-          offDays++;
-          // Paid leave — count separately, NOT added to totalWorkedMins (added to net directly)
-          if(mark.type==='leave'&&mark.paidLeave) paidLeaveDays++;
-          if(mark.type==='holiday') holidayDays++;
-          dayLog.push({ds:ds,dow:dow,kind:mark.type==='holiday'?'hol':'leave',paid:mark.type==='holiday'?holidayPaid:!!mark.paidLeave,note:mark.note||'',rec:rec,punch:punchMins(rec)});
-          continue;
-        }
-        if(mark.paidLeave&&mark.leaveType==='half') paidLeaveDays+=0.5;
-      }
-      workDays++;
-      if(rec&&rec.inTime){
-        var dayMins=rec.workedMins||0;
-        // Calculate from sessions or flat record
-        if(!dayMins){
-          if(rec.sessions&&rec.sessions.length){
-            dayMins=rec.sessions.reduce(function(s,ss){return s+(ss.workedMins||0);},0);
-          } else if(rec.outTime){
-            var[oh,om]=parseTime12(rec.outTime);var[ih,im]=parseTime12(rec.inTime);
-            dayMins=Math.max(0,(oh*60+om)-(ih*60+im));
-          }
-        }
-        var partL=!!(mark&&mark.type==='leave');
-        if(dayMins<minMins){
-          // Worked less than minimum — count as absent
-          absent++;
-          dayLog.push({ds:ds,dow:dow,kind:'tooShort',rec:rec,mins:dayMins,punch:punchMins(rec),minMins:minMins});
-        } else {
-          dayLog.push({ds:ds,dow:dow,kind:'work',rec:rec,mins:dayMins,punch:punchMins(rec),base:Math.min(dayMins,stdMins),ot:Math.max(0,dayMins-stdMins),late:!!rec.late,partLeave:partL?mark:null});
-          present++;
-          if(rec.late) late++;
-          // Cap base hours at standard — OT is separate
-          var baseContrib=Math.min(dayMins,stdMins);
-          totalWorkedMins+=baseContrib;
-          // Short hours — informational only (already reflected in lower base pay)
-          if(dayMins<stdMins){
-            shortDays++;
-            shortMins+=(stdMins-dayMins);
-          }
-          // OT = worked beyond standard hours
-          if(dayMins>stdMins) otMins+=(dayMins-stdMins);
-        }
-      } else {
-        absent++;
-        dayLog.push({ds:ds,dow:dow,kind:'absent',rec:rec});
-      }
-    }
-
-    // ── Payroll calculations ──
-    // Daily rate = salary ÷ days in this month (full attendance = full salary in every month)
-    const perDay=cfg.base/dim;
-    const perDayR=Math.round(perDay);
-
-    // Base pay = actual hours worked (capped at std per day) ÷ std hours × per day rate
-    // Absent days contribute 0 hours — no separate absent deduction needed
-    // Short days contribute their actual hours — no separate short deduction needed
-    var eligibleDays=upto;
-    if(joiningDate&&joiningDate.startsWith(prefix)){
-      var joinDay=parseInt(joiningDate.split('-')[2])||1;
-      eligibleDays=upto-joinDay+1;
-    }
-    var basePay=stdMins>0?RND((totalWorkedMins/stdMins)*perDay):0;
-    // Cap at eligible days worth of salary
-    var maxPay=eligibleDays<upto?RND(perDay*eligibleDays):cfg.base;
-    basePay=Math.min(basePay,maxPay);
-
-    // Short hours — informational only, no deduction
-    var shortDed=0;
-
-    // Absent — informational only, no separate deduction (already 0hrs in base)
-    var absentD=0;
-
-    // OT pay — hours beyond standard per day × OT rate
-    var otPay=RND((otMins/60)*otRatePerHour);
-    var otH=Math.floor(otMins/60),otM2=otMins%60;
-
-    // Weekly off bonus (worked on off day)
-    var weeklyOffBonus=stdMins>0?RND((weeklyOffWorkedMins/stdMins)*perDay):0;
-
-    // Weekly Off Paid Days — shown separately if showWoPay enabled
-    // Business rule (Settings → Pay Rules); paid unless turned off
-    var woPaid=settings.weeklyOffPaid!==false;
-    var woPay=woPaid?RND(weeklyOffPaidDays*perDay):0;
-
-    // Late deduction — stays as separate rule (Option A agreed)
-    var lateD=0;
-    if(cfg.lateRule==='fixed') lateD=late*(cfg.lateAmount||0);
-    else if(cfg.lateRule==='halfday') lateD=Math.floor(late/(cfg.lateHalfAfter||3))*RND(perDay/2);
-
-    const incentive=opts.incentive||0;
-
-    // ── Advance Ledger — single source of truth is advLedger balance ──
     const ledger=pre.ledgers?pre.ledgers[sid]:await fbGet(p.advLedger(sid)).catch(()=>null);
-    const curBalance=ledger&&ledger.balance>0?ledger.balance:0;
-    // For a paid month, add back what that payment recovered: the balance before it
-    const totalOutstanding=curBalance+(payRec?(payRec.advRecovered||0):0);
-    // Split advances: this month vs carry-forward
     const allAdvs=pre.advs?pre.advs.filter(function(a){return a.staffId===sid;}):await fbList(p.advances(),where('staffId','==',sid)).catch(function(){return [];});
-    const thisMonthAdvs=allAdvs.filter(function(a){return !a.opening&&a.date&&a.date.startsWith(prefix);});
-    const thisMonthTotal=thisMonthAdvs.reduce(function(sum,a){return sum+(a.amount||0);},0);
-    const carryFwdAmt=Math.max(0,totalOutstanding-thisMonthTotal);
-
-    // Recover this month: what the owner typed, else this month's advances, else the whole balance
-    const defaultRecover=totalOutstanding>0?(thisMonthTotal>0?thisMonthTotal:totalOutstanding):0;
-    const advRecover=Math.min(opts.advRecover!=null?opts.advRecover:defaultRecover, totalOutstanding);
-    var paidLeaveAmt=RND(paidLeaveDays*perDay);
-    var holidayPay=holidayPaid?RND(holidayDays*perDay):0;
-    if(exactCalc){
-      // Round once: gross = exact total rounded; each line gets whole rupees that add up to it
-      // (floor every line, then give the leftover rupees to the lines with the largest fractions)
-      lateD=Math.round(lateD);
-      const X=[basePay,otPay,weeklyOffBonus,woPay,paidLeaveAmt,holidayPay];
-      const target=Math.round(X.reduce((a,b)=>a+b,0)+incentive-lateD)-incentive+lateD;
-      const F=X.map(Math.floor);let left=target-F.reduce((a,b)=>a+b,0);
-      const ord=X.map((x,i)=>[x-F[i],i]).sort((a,b)=>b[0]-a[0]);
-      for(let k=0;left>0&&k<ord.length;k++,left--)if(X[ord[k][1]]>0)F[ord[k][1]]++;else left++;
-      [basePay,otPay,weeklyOffBonus,woPay,paidLeaveAmt,holidayPay]=F;
-    }
-    const netBeforeAdv=Math.max(0,basePay+otPay+incentive+weeklyOffBonus+woPay+paidLeaveAmt+holidayPay-lateD);
-    const advActual=Math.min(advRecover,netBeforeAdv);
-    const net=Math.max(0,netBeforeAdv-advActual);
-    const advCarryFwd=totalOutstanding-advActual;
-
-    return {staff,cfg,payRec,year,month,prefix,dim,upto,joiningDate,stdHours,stdMins,otRatePerHour,
-      workDays,present,absent,late,offDays,totalWorkedMins,shortMins,shortDays,otMins,
-      weeklyOffWorkedMins,weeklyOffWorked,weeklyOffPaidDays,paidLeaveDays,holidayDays,holidayPaid,
-      perDay,eligibleDays,basePay,otPay,weeklyOffBonus,woPaid,woPay,lateD,incentive,
-      totalOutstanding,thisMonthAdvs,thisMonthTotal,carryFwdAmt,defaultRecover,advRecover,
-      paidLeaveAmt,holidayPay,netBeforeAdv,advActual,net,advCarryFwd,dayLog,minMins,maxPay,exactCalc};
+    const now=new Date();
+    const C=calcPayroll({sid,mv:prefix,staff,cfg:cfgForMonth(rawCfg,prefix,payRec),payRec,
+      today:{y:now.getFullYear(),m:now.getMonth()+1,d:now.getDate()},recs,marks,settings,
+      ledgerBalance:ledger&&ledger.balance>0?ledger.balance:0,advances:allAdvs,
+      incentive:opts.incentive,advRecover:opts.advRecover});
+    return Object.assign({staff},C);
 }
 
 window.renderPayroll=async function(){
@@ -6227,7 +6034,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div style="font-family:var(--fh);font-size:28px;font-weight:800;letter-spacing:-1px;margin-bottom:8px;">Manage your staff<br><span style="background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;">the smart way</span></div>
     <div style="color:var(--muted);font-size:14px;line-height:1.6;max-width:320px;margin:0 auto 14px;">Attendance, payroll, leaves & advances — all in one place. Built for small businesses.</div>
-    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.32.1</span>
+    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.33.0</span>
   </div>
   <div class="feature-grid">
     <div class="feature-card"><div class="feature-icon">👁️</div><div class="feature-title">Selfie Proof</div><div class="feature-desc">Anti-proxy attendance with photo verification</div></div>
@@ -7296,7 +7103,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.32.1</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.33.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7304,11 +7111,21 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.33.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.33.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>The app and the AI assistant (Hermes) now work out salaries with exactly the same calculation, so their numbers always match — same rounding, same salary history, same incentives</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.32.1 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.32.1</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">✓</span><span>Fixed: Create Bot Login showed “Missing or insufficient permissions” and didn't show the password</span></div>
