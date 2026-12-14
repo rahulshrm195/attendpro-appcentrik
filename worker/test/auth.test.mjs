@@ -143,3 +143,82 @@ test('bad requests and the browser preflight', async () => {
   assert.equal(pre.status, 204);
   assert.match(pre.headers.get('access-control-allow-headers'), /Authorization/);
 });
+
+// ── Step 3: secrets scrambled, changes through the API ──
+import { migrateSecrets } from '../src/auth.js';
+
+test('migrateSecrets: plain text becomes hashes in private docs, plain text deleted, logins still work', async () => {
+  await db.commit([
+    { set: 'businesses/M1', data: { name: 'Migrate', companyCode: 'MIG01', ownerUser: 'migowner', ownerPass: 'plain-pw', kioskPin: '24680' } },
+    { set: 'businesses/M1/staff/S1', data: { name: 'Sita', username: 'sita', pin: '1357', active: true } },
+    { set: 'meta/superadmin_config', data: { password: 'super-pass', note: 'keep me' } },
+  ]);
+  const r = await migrateSecrets(db);
+  assert.ok(r.owner >= 1 && r.kiosk >= 1 && r.staff >= 1 && r.superadmin === 1, JSON.stringify(r));
+  const biz = (await db.get('businesses/M1')).data;
+  assert.equal(biz.ownerPass, undefined);
+  assert.equal(biz.kioskPin, undefined);
+  assert.equal(biz.kioskPinSet, true);
+  assert.equal(biz.name, 'Migrate', 'other fields kept');
+  assert.equal((await db.get('businesses/M1/staff/S1')).data.pin, undefined);
+  assert.equal((await db.get('businesses/M1/staff/S1')).data.name, 'Sita');
+  assert.match((await db.get('businesses/M1/private/secrets')).data.ownerPass, /^pbkdf2\$/);
+  assert.equal((await db.get('businesses/M1/private/secrets')).data.kioskPinLength, 5);
+  assert.match((await db.get('businesses/M1/staff_secrets/S1')).data.pin, /^pbkdf2\$/);
+  const meta = (await db.get('meta/superadmin_config')).data;
+  assert.equal(meta.password, undefined);
+  assert.equal(meta.note, 'keep me');
+  // everything still signs in, with the same passwords / PINs
+  assert.equal((await post('/auth/owner', { username: 'migowner', password: 'plain-pw' })).status, 200);
+  const k = await post('/auth/kiosk', { companyCode: 'MIG01', pin: '24680' });
+  assert.equal(k.status, 200);
+  assert.equal(k.body.kioskPinLength, 5);
+  assert.equal((await post('/auth/verify-pin', { staffId: 'S1', pin: '1357' }, k.body.session)).status, 200);
+  assert.equal((await post('/auth/staff', { companyCode: 'MIG01', username: 'sita', pin: '1357' })).status, 200);
+  assert.equal((await post('/auth/superadmin', { password: 'super-pass' })).status, 200);
+  // running again changes nothing
+  const again = await migrateSecrets(db);
+  assert.equal(again.owner + again.kiosk + again.staff + again.superadmin, 0);
+});
+
+test('owner changes password, kiosk PIN and a staff PIN through the API', async () => {
+  await db.commit([
+    { set: 'businesses/C1', data: { name: 'Change', companyCode: 'CHG01', ownerUser: 'chowner', ownerPass: 'old-pw', kioskPin: '1111' } },
+    { set: 'businesses/C1/staff/T1', data: { name: 'Tara', username: 'tara', pin: '2222', active: true } },
+  ]);
+  const own = (await post('/auth/owner', { username: 'chowner', password: 'old-pw' })).body.session;
+  assert.equal((await post('/auth/set-password', { current: 'nope', password: 'new-pw' }, own)).status, 401);
+  assert.equal((await post('/auth/set-password', { current: 'old-pw', password: 'new-pw' }, own)).status, 200);
+  assert.equal((await db.get('businesses/C1')).data.ownerPass, undefined);
+  assert.equal((await post('/auth/owner', { username: 'chowner', password: 'old-pw' })).status, 401);
+  assert.equal((await post('/auth/owner', { username: 'chowner', password: 'new-pw' })).status, 200);
+  assert.equal((await post('/auth/set-kiosk-pin', { pin: '12' }, own)).status, 400);
+  assert.equal((await post('/auth/set-kiosk-pin', { pin: '987654' }, own)).status, 200);
+  const k = await post('/auth/kiosk', { companyCode: 'CHG01', pin: '987654' });
+  assert.equal(k.status, 200);
+  assert.equal(k.body.kioskPinLength, 6);
+  assert.equal((await post('/auth/set-staff-pin', { staffId: 'T1', pin: '4444' }, own)).status, 200);
+  assert.equal((await db.get('businesses/C1/staff/T1')).data.pin, undefined);
+  assert.equal((await post('/auth/staff', { companyCode: 'CHG01', username: 'tara', pin: '2222' })).status, 401);
+  assert.equal((await post('/auth/staff', { companyCode: 'CHG01', username: 'tara', pin: '4444' })).status, 200);
+  // only the owner may change things; another shop's staff can't be touched
+  assert.equal((await post('/auth/set-staff-pin', { staffId: 'T1', pin: '0000' }, k.body.session)).status, 401);
+  assert.equal((await post('/auth/set-staff-pin', { staffId: 'K1', pin: '0000' }, own)).status, 404);
+});
+
+test('register: a new shop with a hashed owner password, signed in; codes and usernames unique', async () => {
+  const r = await post('/auth/register', { name: 'New Shop', location: 'Nashik', punchInTime: '09:30', username: 'NewOwner', password: 'pw1234', companyCode: 'new 01' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.role, 'owner');
+  const id = r.body.business.id;
+  assert.equal(r.body.business.companyCode, 'NEW01');
+  const biz = (await db.get(`businesses/${id}`)).data;
+  assert.equal(biz.ownerPass, undefined);
+  assert.equal(biz.ownerUser, 'newowner');
+  assert.equal((await db.get(`businesses/${id}/settings/main`)).data.punchInTime, '09:30');
+  assert.match((await db.get(`businesses/${id}/private/secrets`)).data.ownerPass, /^pbkdf2\$/);
+  assert.equal((await post('/auth/owner', { username: 'newowner', password: 'pw1234' })).status, 200);
+  assert.equal((await post('/auth/register', { name: 'X', username: 'other', password: 'pw1234', companyCode: 'NEW01' })).status, 409);
+  assert.equal((await post('/auth/register', { name: 'X', username: 'newowner', password: 'pw1234', companyCode: 'NEW02' })).status, 409);
+  assert.equal((await post('/auth/register', { name: 'X', username: 'u2', password: 'pw', companyCode: 'NEW03' })).status, 400);
+});

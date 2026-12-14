@@ -13,12 +13,14 @@ import {
 import { slipHtml, slipsDocument } from './slip.js';
 import { calcPayroll, cfgForMonth, defaultSalaryCfg } from '../../shared/payroll.js';
 import { runNotifications, runPunchPing, loadDay, dayInfo } from './notify.js';
-import { handleAuth } from './auth.js';
+import { handleAuth, migrateSecrets, hashSecret } from './auth.js';
 
 export default {
   // Cron (wrangler.toml [triggers]): owner push notifications
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runNotifications(env, new Date(event.scheduledTime)).catch((e) => console.error('notify', e)));
+    // Security: scramble any password / PIN still saved as plain text (e.g. by an old app version)
+    ctx.waitUntil(migrateSecrets(createFirestore(env)).catch((e) => console.error('secrets', e)));
   },
   async fetch(request, env, ctx) {
     try {
@@ -275,8 +277,11 @@ async function addStaff(ctx, bizId) {
   const existing = await ctx.db.list(P.staff(bizId), [['username', '==', username]]);
   if (existing.length) throw new HttpError(409, 'conflict', 'Username already taken');
   const id = newId();
-  const data = { name, username, pin, active: true, joiningDate, _createdAt: new Date() };
-  await ctx.db.commit([{ set: P.staffDoc(bizId, id), data, ifMissing: true }]);
+  const data = { name, username, active: true, joiningDate, _createdAt: new Date() };
+  await ctx.db.commit([
+    { set: P.staffDoc(bizId, id), data, ifMissing: true },
+    { set: `businesses/${bizId}/staff_secrets/${id}`, data: { pin: await hashSecret(pin) } },
+  ]);
   return json({ staff: { id, ...stripSecrets(data) } }, 201);
 }
 

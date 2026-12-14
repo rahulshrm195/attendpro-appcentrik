@@ -132,7 +132,8 @@ test('staff: list hides PINs, add validates and rejects duplicate usernames', as
   assert.equal(r.body.staff.username, 'neha');
   assert.equal(r.body.staff.pin, undefined);
   const saved = await db.get(`${B}/staff/${r.body.staff.id}`);
-  assert.equal(saved.data.pin, '4321');
+  assert.equal(saved.data.pin, undefined, 'no plain-text PIN on the staff record');
+  assert.match((await db.get(`${B}/staff_secrets/${r.body.staff.id}`)).data.pin, /^pbkdf2\$/);
   assert.equal(saved.data.active, true);
 });
 

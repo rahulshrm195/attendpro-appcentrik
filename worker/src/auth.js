@@ -8,6 +8,15 @@
 //   POST /auth/superadmin  {password}                          → super admin login
 //   POST /auth/verify-pin  {staffId, pin}   (kiosk/owner session) → a staff PIN is right
 //   POST /auth/kiosk-exit  {pin}            (kiosk session)       → the kiosk PIN is right
+//   POST /auth/register    {name, location?, punchInTime?, username, password, companyCode}
+//                                                            → a new shop + its owner login
+//   POST /auth/set-password  {current, password}   (owner session) → change the owner password
+//   POST /auth/set-kiosk-pin {pin}                 (owner session) → set the kiosk PIN
+//   POST /auth/set-staff-pin {staffId, pin}        (owner session) → set a staff member's PIN
+// Passwords and PINs are stored only as PBKDF2 hashes (step 3), in documents no phone
+// can read: businesses/{biz}/private/secrets {ownerPass, kioskPin, kioskPinLength},
+// businesses/{biz}/staff_secrets/{sid} {pin}, meta_private/superadmin {password}.
+// migrateSecrets() (every 5 minutes, from the cron) hashes any plain text left behind.
 // A login answers {token, session, role, ...}:
 //   token   — a Firebase custom token: the app signs in to Firebase with it, and the
 //             database rules (step 4) let it reach only its own shop, per role.
@@ -63,6 +72,10 @@ const ROUTES = {
   '/auth/superadmin': superadminLogin,
   '/auth/verify-pin': verifyPin,
   '/auth/kiosk-exit': kioskExit,
+  '/auth/register': register,
+  '/auth/set-password': setPassword,
+  '/auth/set-kiosk-pin': setKioskPin,
+  '/auth/set-staff-pin': setStaffPin,
 };
 
 // ── Routes ──
@@ -181,6 +194,113 @@ async function kioskExit(ctx) {
   }
   await fail(ctx, key);
   throw wrong('Wrong PIN');
+}
+
+// ── Changes (owner, signed in) ──
+
+async function setPassword(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const current = str(ctx.body.current, 'current', false);
+  const password = str(ctx.body.password, 'password', false);
+  if (password.length < 4) throw new AuthError(400, 'bad_request', 'Password must be at least 4 characters');
+  const key = 'setpass:' + s.biz;
+  await checkLimit(ctx, key);
+  const b = await ctx.db.get(`businesses/${s.biz}`);
+  const secrets = await privateSecrets(ctx, s.biz);
+  if (!b || !await secretMatches(current, secrets.ownerPass, b.data.ownerPass)) {
+    await fail(ctx, key);
+    throw wrong('Current password is wrong');
+  }
+  await clearLimit(ctx, key);
+  await ctx.db.commit([
+    { set: `businesses/${s.biz}/private/secrets`, data: { ownerPass: await hashSecret(password) }, merge: true },
+    { set: `businesses/${s.biz}`, data: {}, remove: ['ownerPass'] },
+  ]);
+  return { ok: true };
+}
+
+async function setKioskPin(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const pin = str(ctx.body.pin, 'pin', false);
+  if (!/^\d{4,6}$/.test(pin)) throw new AuthError(400, 'bad_request', 'Kiosk PIN must be 4–6 digits');
+  await ctx.db.commit([
+    { set: `businesses/${s.biz}/private/secrets`, data: { kioskPin: await hashSecret(pin), kioskPinLength: pin.length }, merge: true },
+    { set: `businesses/${s.biz}`, data: { kioskPinSet: true }, remove: ['kioskPin'] },
+  ]);
+  return { ok: true };
+}
+
+async function setStaffPin(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const sid = id(ctx.body.staffId);
+  const pin = str(ctx.body.pin, 'pin', false);
+  if (!/^\d{4}$/.test(pin)) throw new AuthError(400, 'bad_request', 'PIN must be 4 digits');
+  if (!await ctx.db.get(`businesses/${s.biz}/staff/${sid}`)) throw new AuthError(404, 'not_found', 'Staff member not found');
+  await ctx.db.commit([
+    { set: `businesses/${s.biz}/staff_secrets/${sid}`, data: { pin: await hashSecret(pin) } },
+    { set: `businesses/${s.biz}/staff/${sid}`, data: {}, remove: ['pin'] },
+  ]);
+  return { ok: true };
+}
+
+// A new shop: the business, its settings and the owner's (hashed) password, then signed in
+async function register(ctx) {
+  const b = ctx.body;
+  const name = str(b.name, 'name');
+  const username = str(b.username, 'username').toLowerCase();
+  const password = str(b.password, 'password', false);
+  const code = str(b.companyCode, 'companyCode').toUpperCase().replace(/\s/g, '');
+  const location = typeof b.location === 'string' ? b.location.trim().slice(0, 120) : '';
+  const punchInTime = typeof b.punchInTime === 'string' && /^\d{2}:\d{2}$/.test(b.punchInTime) ? b.punchInTime : '10:00';
+  if (name.length > 80) throw new AuthError(400, 'bad_request', 'Business name is too long');
+  if (password.length < 4) throw new AuthError(400, 'bad_request', 'Password must be 4+ characters');
+  if (!/^[A-Z0-9]{4,10}$/.test(code)) throw new AuthError(400, 'bad_request', 'Company code must be 4–10 letters or numbers');
+  if (!/^[a-z0-9._-]{2,40}$/.test(username)) throw new AuthError(400, 'bad_request', 'Username: 2–40 letters, numbers, . _ or -');
+  const all = await ctx.db.list('businesses');
+  if (all.some((x) => String(x.data.companyCode || '').toUpperCase() === code)) throw new AuthError(409, 'taken', 'That company code is already used — pick another');
+  if (all.some((x) => String(x.data.ownerUser || '').toLowerCase() === username)) throw new AuthError(409, 'taken', 'That owner username is already used — pick another');
+  const bizId = 'biz_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+  const data = { name, location, ownerUser: username, companyCode: code, createdAt: new Date().toISOString() };
+  await ctx.db.commit([
+    { set: `businesses/${bizId}`, data, ifMissing: true },
+    { set: `businesses/${bizId}/settings/main`, data: { punchInTime } },
+    { set: `businesses/${bizId}/private/secrets`, data: { ownerPass: await hashSecret(password) } },
+  ]);
+  return grant(ctx, { role: 'owner', biz: bizId }, { business: publicBiz({ id: bizId, data }) });
+}
+
+// ── Scramble every password / PIN still in plain text, and delete the plain text ──
+// Plain text written after a hash (an old app version changing a PIN) is the newer one, so it wins.
+export async function migrateSecrets(db) {
+  const report = { businesses: 0, owner: 0, kiosk: 0, staff: 0, superadmin: 0 };
+  const sa = await db.get('meta/superadmin_config');
+  if (sa && sa.data.password) {
+    await db.commit([
+      { set: 'meta_private/superadmin', data: { password: await hashSecret(sa.data.password) }, merge: true },
+      { set: 'meta/superadmin_config', data: {}, remove: ['password'] },
+    ]);
+    report.superadmin++;
+  }
+  for (const b of await db.list('businesses')) {
+    report.businesses++;
+    const writes = [];
+    const sec = {};
+    if (b.data.ownerPass) { sec.ownerPass = await hashSecret(b.data.ownerPass); report.owner++; }
+    if (b.data.kioskPin) { sec.kioskPin = await hashSecret(b.data.kioskPin); sec.kioskPinLength = String(b.data.kioskPin).length; report.kiosk++; }
+    if (Object.keys(sec).length) {
+      writes.push({ set: `businesses/${b.id}/private/secrets`, data: sec, merge: true });
+      writes.push({ set: `businesses/${b.id}`, data: sec.kioskPin ? { kioskPinSet: true } : {},
+        remove: ['ownerPass', 'kioskPin'].filter((k) => b.data[k] != null) });
+    }
+    for (const st of await db.list(`businesses/${b.id}/staff`)) {
+      if (st.data.pin == null || st.data.pin === '') continue;
+      writes.push({ set: `businesses/${b.id}/staff_secrets/${st.id}`, data: { pin: await hashSecret(st.data.pin) } });
+      writes.push({ set: `businesses/${b.id}/staff/${st.id}`, data: {}, remove: ['pin'] });
+      report.staff++;
+    }
+    for (let i = 0; i < writes.length; i += 400) await db.commit(writes.slice(i, i + 400));
+  }
+  return report;
 }
 
 // ── Helpers ──
