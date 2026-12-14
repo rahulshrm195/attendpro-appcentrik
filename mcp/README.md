@@ -118,8 +118,7 @@ Run the same `curl … | bash` command again (enter the email and password again
 
 - Bot login: email `<name>-<6 random>@bots.attendpro.appcentrik.in` and a 20-letter
   password, made in the app. The password itself is never stored: the app saves
-  `bot_logins/{sha256(email)}` `{biz}` and `businesses/{biz}/bots/{sha256(email + "\n" + password)}`
-  `{name, email, active, createdAt}`. The server sends it as HTTP Basic auth.
+  `businesses/{biz}/bots/{sha256(email + "\n" + password)}` `{name, email, active, createdAt}`. The server sends it as HTTP Basic auth.
 - The Worker accepts it like the master API key, but only for `/biz/{that business}/…`,
   and refuses adding staff and `/notify/run`. Older bot keys (`ATTENDPRO_KEY=apb.…`)
   still work. Edits it makes carry

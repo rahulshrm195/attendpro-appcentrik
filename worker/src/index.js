@@ -104,8 +104,11 @@ async function handle(request, env) {
 // switches them off in the app (Settings → AI Assistant Access).
 const BOT_KEY = /^apb\.([A-Za-z0-9_-]{1,128})\.([A-Za-z0-9]{32,64})$/;
 // Bot login (email + password, like the LathePro and orders bots), sent as HTTP Basic.
-// bot_logins/{sha256(email)} {biz} says which business it belongs to; the login itself is
+// Stored only inside the shop (the app's Firestore rules allow nothing else):
 // businesses/{biz}/bots/{sha256(email + "\n" + password)} {name, email, active, ...}.
+// The email doesn't say which shop, so the first sign-in looks in each one; the answer
+// is remembered (per Worker instance) so later calls are one read.
+const loginBiz = new Map(); // email → bizId
 async function authorizeLogin(header, env) {
   let email = '', password = '';
   try {
@@ -116,12 +119,20 @@ async function authorizeLogin(header, env) {
   const wrong = new HttpError(401, 'unauthorized', 'Bot email or password is wrong, or this bot login is switched off (AttendPro → Settings → AI Assistant Access)');
   if (!email || !password || email.length > 200 || password.length > 200) throw wrong;
   const db = createFirestore(env);
-  const idx = await db.get(`bot_logins/${await sha256Hex(email)}`);
-  const biz = idx && typeof idx.data.biz === 'string' ? idx.data.biz : '';
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(biz)) throw wrong;
-  const doc = await db.get(`businesses/${biz}/bots/${await sha256Hex(email + '\n' + password)}`);
-  if (!doc || doc.data.active !== true || doc.data.email !== email) throw wrong;
-  return { bot: true, bizId: biz, name: String(doc.data.name || 'bot'), db };
+  const hash = await sha256Hex(email + '\n' + password);
+  const find = async (biz) => {
+    const doc = await db.get(`businesses/${biz}/bots/${hash}`);
+    return doc && doc.data.email === email ? { biz, doc } : null;
+  };
+  let hit = loginBiz.has(email) ? await find(loginBiz.get(email)) : null;
+  if (!hit) {
+    const ids = (await db.list('businesses')).map((b) => b.id).filter((id) => /^[A-Za-z0-9_-]{1,128}$/.test(id));
+    hit = (await Promise.all(ids.map(find))).find(Boolean) || null;
+  }
+  if (!hit) { loginBiz.delete(email); throw wrong; }
+  loginBiz.set(email, hit.biz);
+  if (hit.doc.data.active !== true) throw wrong;
+  return { bot: true, bizId: hit.biz, name: String(hit.doc.data.name || 'bot'), db };
 }
 async function authorize(request, env) {
   const basic = /^Basic (.+)$/.exec(request.headers.get('Authorization') || '');

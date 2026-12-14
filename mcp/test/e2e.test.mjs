@@ -72,9 +72,7 @@ before(async () => {
     { set: `${B}/requests/R1`, data: { type: 'advance', staffId: 'S2', staffName: 'Mukesh Varma', amount: 1500, reason: 'fees', status: 'pending', ts: 1 } },
     { set: `${B}/bots/${await sha(BOT)}`, data: { name: 'hermes', active: true } },
     { set: `${B}/bots/${await sha(OFF)}`, data: { name: 'old', active: false } },
-    { set: `bot_logins/${await sha(LOGIN.ATTENDPRO_EMAIL)}`, data: { biz: 'B1' } },
     { set: `${B}/bots/${await sha(LOGIN.ATTENDPRO_EMAIL + '\n' + LOGIN.ATTENDPRO_PASSWORD)}`, data: { name: 'attendpro', email: LOGIN.ATTENDPRO_EMAIL, active: true } },
-    { set: `bot_logins/${await sha(LOGIN_OFF.ATTENDPRO_EMAIL)}`, data: { biz: 'B1' } },
     { set: `${B}/bots/${await sha(LOGIN_OFF.ATTENDPRO_EMAIL + '\n' + LOGIN_OFF.ATTENDPRO_PASSWORD)}`, data: { name: 'old', email: LOGIN_OFF.ATTENDPRO_EMAIL, active: false } },
   ]);
   http = createServer(async (req, res) => {
