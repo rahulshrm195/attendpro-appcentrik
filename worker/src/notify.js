@@ -16,7 +16,7 @@
 import { createFirestore, FirestoreError } from './firestore.js';
 import { ensureVapid, sendPush } from './webpush.js';
 import { todayStr, localHHMM, isLateAt, minsToHM, pad } from './attendance.js';
-import { defaultSalaryCfg } from './payroll.js';
+import { defaultSalaryCfg } from '../../shared/payroll.js';
 
 export const NOTIF_DEFAULTS = {
   requests: true,

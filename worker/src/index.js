@@ -11,7 +11,7 @@ import {
   detectAnomalies, publicRecord, planDoubleTapFix, reviewFlags, minsToHM, fmt12,
 } from './attendance.js';
 import { slipHtml, slipsDocument } from './slip.js';
-import { computePayroll, defaultSalaryCfg } from './payroll.js';
+import { calcPayroll, cfgForMonth, defaultSalaryCfg } from '../../shared/payroll.js';
 import { runNotifications, runPunchPing, loadDay, dayInfo } from './notify.js';
 
 export default {
@@ -454,8 +454,8 @@ function autoStdHours(cfg) {
   return Math.max(1, Math.round(((e[0] * 60 + e[1]) - (s[0] * 60 + s[1])) / 60 * 2) / 2);
 }
 
-// Payroll for one staff member. A paid month uses what was saved at payment
-// (incentive, advance recovered; outstanding = current balance + that recovery).
+// Payroll for one staff member — the same calculation as the app (shared/payroll.js).
+// A paid month uses what was saved at payment (salary settings, incentive, advance recovered).
 // An unpaid month uses what the owner saved in the payroll sheet (payroll_drafts:
 // incentive, advance recovery), the same as the app's Payroll screens.
 function staffPayroll(M, sid, opts = {}) {
@@ -464,18 +464,32 @@ function staffPayroll(M, sid, opts = {}) {
   const paid = M.payMap[sid] || null;
   const draft = paid ? null : (M.draftMap && M.draftMap[sid]) || null;
   const curBal = M.ledgerMap[sid] ? M.ledgerMap[sid].balance || 0 : 0;
-  const result = computePayroll({
-    cfg: cfgDoc || defaultSalaryCfg(),
-    staff, sid, year: M.y, month: M.m, today: M.today,
-    recs: M.recMap, marks: M.marks,
-    ledgerBalance: curBal + (paid ? paid.advRecovered || 0 : 0),
+  const C = calcPayroll({
+    sid, mv: M.month, staff, cfg: cfgForMonth(cfgDoc, M.month, paid), payRec: paid,
+    today: M.today, recs: M.recMap, marks: M.marks,
+    settings: { weeklyOffPaid: M.weeklyOffPaid, holidayPaid: M.holidayPaid },
+    ledgerBalance: curBal,
     advances: M.advances.filter((a) => a.data.staffId === sid).map((a) => a.data),
-    weeklyOffPaid: M.weeklyOffPaid, holidayPaid: M.holidayPaid,
     incentive: opts.incentive != null ? opts.incentive
       : paid ? paid.incentive || 0 : (draft && draft.incentive) || 0,
-    advanceRecover: opts.advanceRecover != null ? opts.advanceRecover
+    advRecover: opts.advanceRecover != null ? opts.advanceRecover
       : paid ? paid.advRecovered || 0 : (draft && draft.advRecover != null ? draft.advRecover : null),
   });
+  const result = {
+    month: C.prefix,
+    daysCounted: C.upto,
+    attendance: { workDays: C.workDays, present: C.present, absent: C.absent, late: C.late, offDays: C.offDays,
+      weeklyOffDays: C.weeklyOffPaidDays, holidays: C.holidayDays, weeklyOffWorked: C.weeklyOffWorked,
+      paidLeaveDays: C.paidLeaveDays, shortDays: C.shortDays, shortMins: C.shortMins, otMins: C.otMins,
+      baseWorkedMins: C.totalWorkedMins },
+    rates: { base: C.cfg.base, perDay: Math.round(C.perDay), standardHours: C.stdHours,
+      otRatePerHour: Math.round(C.otRatePerHour * 100) / 100 },
+    pay: { basePay: C.basePay, otPay: C.otPay, incentive: C.incentive, weeklyOffBonus: C.weeklyOffBonus,
+      weeklyOffPay: C.woPay, holidayPay: C.holidayPay, paidLeave: C.paidLeaveAmt, lateDeduction: C.lateD,
+      gross: C.netBeforeAdv, advanceRecovered: C.advActual, net: C.net },
+    advances: { outstanding: C.totalOutstanding, thisMonth: C.thisMonthTotal, carriedIn: C.carryFwdAmt,
+      carryForwardAfter: C.advCarryFwd },
+  };
   return {
     staffId: sid, staffName: staff.name, active: !!staff.active, salaryConfigured: !!cfgDoc,
     payment: paid ? { paid: true, date: paid.date, mode: paid.mode, note: paid.note || '', net: paid.net } : { paid: false },

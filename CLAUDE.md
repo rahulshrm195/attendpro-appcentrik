@@ -14,7 +14,13 @@
     view") and the computer layout `#desk` (1100px+, code under "COMPUTER
     LAYOUT"). Both use the same functions: salary = `computePayroll()`,
     payment = `recordPayment()`, edits/approvals = the classic functions.
-    Never add payroll math to the desk; change `computePayroll()` instead.
+    Never add payroll math to the desk.
+- `shared/payroll.js` — THE salary calculation (`calcPayroll`, `cfgForMonth`,
+  `salaryCfgFor`, …), pure maths with no database. The app imports it
+  (`computePayroll()` in index.html only loads the data) and so does the Worker
+  (`staffPayroll()` in worker/src/index.js), so the app, slips and the Hermes bot
+  always agree. Change pay rules here only; tests in `worker/test/payroll.test.mjs`.
+  `sw.js` precaches it (the app can't start offline without it).
   - Classic render functions call `deskPing()` so the desk refreshes.
 - `sw.js` — service worker (network-first cache).
 - `worker/` — Cloudflare Worker API, live at
@@ -35,16 +41,16 @@
   `businesses/{biz}/bots/{hash}`) still work. Both reach only their own business, can't add
   staff or run notifications; edits carry `lastApiEdit.by: "bot:<name>"`. Made in
   Settings → AI Assistant Access (`renderBots`, `createBotLogin`, `toggleBotKey`, `deleteBotKey`).
-- `mcp/` — AttendPro MCP server for Hermes (v1.32.1), like the orders and LathePro ones:
+- `mcp/` — AttendPro MCP server for Hermes (v1.33.0), like the orders and LathePro ones:
   Node 20+, `@modelcontextprotocol/sdk`, `zod`; `server.js` (tools: today, list_staff,
   attendance, day_record, fix_punch, remove_session, autofix_double_taps, payroll,
   salary_slip, give_advance, requests), `lib/api.js` (calls the Worker with the bot login, `ATTENDPRO_EMAIL` / `ATTENDPRO_PASSWORD`),
   `lib/util.js` (staff by name, "9:30 pm" times), `setup.sh` (installs into Hermes on the
   Mac), `create-bot.sh` (makes a separate Hermes bot `attendpro`: profile, `SOUL.md`,
   bot login, optional Telegram + monthly jobs on the 28th and 1st, gateway), `README.md`. Tests: `npm test`, `npm run test:e2e` (server → Worker → emulator).
-  It has no pay maths of its own: payroll comes from the Worker, which (like the app)
-  uses the payment for a paid month and the saved payroll sheet (`payroll_drafts`:
-  incentive, advance recovery) for an unpaid one.
+  It has no pay maths of its own: payroll comes from the Worker, which uses
+  `shared/payroll.js` like the app, the payment for a paid month and the saved payroll
+  sheet (`payroll_drafts`: incentive, advance recovery) for an unpaid one.
 
 ## Pending requests (do in the next update, then remove from here)
 - Tab bar runs off the right edge on phones (Payroll/Staff/Settings hidden
