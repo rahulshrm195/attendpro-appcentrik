@@ -89,17 +89,19 @@ async function authPost(path,body,useSession){
   return d;
 }
 // Log in through the API, then sign this device in to Firebase
-async function apiLogin(path,body){
-  const d=await authPost(path,body);
+// (useSession: /auth/switch, which needs the current owner's session)
+async function apiLogin(path,body,useSession){
+  const d=await authPost(path,body,useSession);
   if(authUser){try{await signOut(auth);}catch(e){}}
   const cred=await signInWithCustomToken(auth,d.token);
   authUser=cred.user;authClaims=await claimsOf(cred.user);
   localStorage.setItem('ap_api_session',d.session);
+  if(d.role==='owner')ls.set('ap_linked',d.linked||[]);else localStorage.removeItem('ap_linked');
   registerDevice();
   return d;
 }
 async function appSignOut(){
-  localStorage.removeItem('ap_api_session');localStorage.removeItem('ap_auth_claims');
+  localStorage.removeItem('ap_api_session');localStorage.removeItem('ap_auth_claims');localStorage.removeItem('ap_linked');
   authClaims=null;authUser=null;
   try{await signOut(auth);}catch(e){}
 }
@@ -113,13 +115,14 @@ async function registerDevice(force){
   try{
     if(!authClaims||!authClaims.biz)return;
     const last=+localStorage.getItem('ap_device_seen')||0;
-    if(!force&&Date.now()-last<3600*1000&&localStorage.getItem('ap_device_role')===authClaims.role+':'+(authClaims.sid||''))return;
+    const who=authClaims.role+':'+(authClaims.sid||'')+':'+authClaims.biz;
+    if(!force&&Date.now()-last<3600*1000&&localStorage.getItem('ap_device_role')===who)return;
     const ua=navigator.userAgent||'';
     const kind=/iPhone|iPad/.test(ua)?'iPhone/iPad':/Android/.test(ua)?'Android':/Mac/.test(ua)?'Mac':/Windows/.test(ua)?'Windows':'Device';
     await setDoc(doc(db,`businesses/${authClaims.biz}/devices/${deviceId()}`),
       {role:authClaims.role,staffId:authClaims.sid||null,kind,app:APP_VERSION,lastSeen:Date.now(),_updatedAt:serverTimestamp()},{merge:true});
     localStorage.setItem('ap_device_seen',String(Date.now()));
-    localStorage.setItem('ap_device_role',authClaims.role+':'+(authClaims.sid||''));
+    localStorage.setItem('ap_device_role',who);
   }catch(e){}
 }
 
@@ -131,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.35.0';
+const APP_VERSION = 'v1.36.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -507,6 +510,7 @@ async function boot(){
       document.getElementById('owner-panel-wrap').style.display='block';
       document.getElementById('owner-biz-title').textContent=biz.name;
       loadOwnerSettings();renderOwnerToday();populateDropdowns();renderQRCode();ownerPushRefresh();
+      refreshLinked();
       const openQ=new URLSearchParams(location.search).get('open');
       if(openQ){history.replaceState(null,'',location.pathname);setTimeout(()=>openFromNotification(openQ),700);}
       const themeBtn=document.getElementById('theme-btn');
@@ -1084,8 +1088,9 @@ window.ownerLogin=async function(){
   if(!u||!pw)return toast('Enter username and password',true);
   setLoading(true,'Signing in…');
   try{
-    await apiLogin('owner',{username:u,password:pw,bizId:BIZ_ID});
-    await loadSignedInBiz(BIZ_ID);
+    // Any shop's owner login works here (the phone may be connected to another shop)
+    const d=await apiLogin('owner',{username:u,password:pw});
+    await loadSignedInBiz(d.business.id);
   }catch(e){
     setLoading(false);
     document.getElementById('owner-pass-inp').value='';
@@ -1103,6 +1108,7 @@ function openOwnerPanel(){
     loadOwnerSettings();renderOwnerToday();populateDropdowns();renderQRCode();ownerPushRefresh();
     requestNotifPermission();
     localStorage.setItem('ap_owner_session','1');
+    refreshLinked();
     // Sync theme button icon
     const themeBtn=document.getElementById('theme-btn');
     if(themeBtn) themeBtn.textContent=document.body.classList.contains('light-theme')?'🌙':'☀️';
@@ -1133,6 +1139,84 @@ window.ownerLogout=function(){
   localStorage.removeItem('ap_settings_cache');
   BIZ_ID=null;biz={};staffArr=[];settings={};bankCache=null;
   showScreen('screen-landing');
+};
+
+// ─────────────────────────────────────────────
+//  LINKED BUSINESSES (one owner, several shops)
+//  Linked once in Settings with the other shop's owner login; after that any
+//  sign-in to one of them switches to the others without a password (/auth/switch).
+//  ap_linked = the other linked shops [{id,name,location}], from the last sign-in / refresh.
+// ─────────────────────────────────────────────
+const linkedShops=()=>ls.get('ap_linked',[])||[];
+function showSwitchButtons(){
+  const on=linkedShops().length>0;
+  ['owner-switch-btn','dk-switch'].forEach(id=>{const b=document.getElementById(id);if(b)b.hidden=!on;});
+}
+// Fresh list from the API (a link made on another device shows up here too)
+async function refreshLinked(){
+  showSwitchButtons();renderLinkedCard();
+  if(!localStorage.getItem('ap_api_session'))return;
+  try{
+    const d=await authPost('linked',{},true);
+    ls.set('ap_linked',d.linked||[]);
+  }catch(e){}
+  showSwitchButtons();renderLinkedCard();
+}
+function renderLinkedCard(){
+  const el=document.getElementById('linked-list');if(!el)return;
+  const L=linkedShops();
+  el.innerHTML=L.length?L.map(b=>`<div class="card-sm" style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+      <div style="flex:1;min-width:0;"><div style="font-weight:700;">${ksEsc(b.name||'')}</div><div style="font-size:11px;color:var(--muted);">${ksEsc(b.location||'')}</div></div>
+      <button class="btn btn-primary btn-sm" style="width:auto;" onclick="switchBiz('${ksEsc(b.id)}')">Open</button>
+      <button class="btn btn-ghost btn-sm" style="width:auto;" onclick="unlinkBiz('${ksEsc(b.id)}')">Unlink</button></div>`).join('')
+    :'<p style="font-size:12px;color:var(--muted);margin-bottom:10px;">No other business linked yet.</p>';
+}
+window.openBizSwitcher=function(){
+  const cur=`<div class="card-sm" style="display:flex;align-items:center;gap:10px;margin-bottom:8px;border-color:var(--green);">
+      <div style="flex:1;min-width:0;"><div style="font-weight:700;">${ksEsc(biz&&biz.name||'')}</div><div style="font-size:11px;color:var(--muted);">${ksEsc(biz&&biz.location||'')}</div></div>
+      <span class="chip chip-green">Open now</span></div>`;
+  document.getElementById('switch-biz-list').innerHTML=cur+linkedShops().map(b=>`<button class="card-sm" style="display:flex;align-items:center;gap:10px;margin-bottom:8px;width:100%;text-align:left;cursor:pointer;color:var(--text);font:inherit;" onclick="switchBiz('${ksEsc(b.id)}')">
+      <div style="flex:1;min-width:0;"><div style="font-weight:700;">${ksEsc(b.name||'')}</div><div style="font-size:11px;color:var(--muted);">${ksEsc(b.location||'')}</div></div>
+      <span style="color:var(--accent);font-weight:700;">Open →</span></button>`).join('');
+  document.getElementById('sheet-switch-biz').classList.add('open');
+};
+// Signed in as the owner of the other shop, then the app restarts on it
+window.switchBiz=async function(bizId){
+  closeSheet('sheet-switch-biz');
+  setLoading(true,'Opening…');
+  try{
+    const d=await apiLogin('switch',{bizId},true);
+    localStorage.setItem('ap_biz_id',d.business.id);
+    localStorage.setItem('ap_owner_session','1');
+    location.reload();
+  }catch(e){
+    setLoading(false);
+    toast(e.status===401?'Please log out and sign in again to switch':(e.message||'Could not switch'),true);
+    refreshLinked();
+  }
+};
+window.linkBiz=async function(){
+  const u=v('link-user').toLowerCase(),pw=v('link-pass');
+  if(!u||!pw)return toast('Enter the other business\'s owner username and password',true);
+  setLoading(true,'Linking…');
+  try{
+    const d=await authPost('link',{username:u,password:pw},true);
+    ls.set('ap_linked',d.linked||[]);
+    document.getElementById('link-user').value='';document.getElementById('link-pass').value='';
+    showSwitchButtons();renderLinkedCard();
+    toast('✓ Linked — open it with ⇄ Switch business');
+  }catch(e){toast(e.message||'Could not link',true);}
+  setLoading(false);
+};
+window.unlinkBiz=async function(bizId){
+  const b=linkedShops().find(x=>x.id===bizId);
+  if(!confirm('Unlink "'+(b?b.name:'this business')+'"?\n\nYou can link it again later with its owner username and password.'))return;
+  try{
+    const d=await authPost('unlink',{bizId},true);
+    ls.set('ap_linked',d.linked||[]);
+    showSwitchButtons();renderLinkedCard();
+    toast('✓ Unlinked');
+  }catch(e){toast(e.message||'Could not unlink',true);}
 };
 
 // ─────────────────────────────────────────────
@@ -3455,13 +3539,13 @@ window.savePayRules=async function(){
   }catch(e){toast('Error: '+e.message,true);}
 };
 window.changeOwnerPass=async function(){
-  const cur=v('set-owner-pass-cur'),np=v('set-owner-pass');
-  if(!cur)return toast('Enter your current password',true);
+  const np=v('set-owner-pass'),np2=v('set-owner-pass2');
   if(!np||np.length<4)return toast('Min 4 characters',true);
+  if(np!==np2)return toast('The two passwords don\'t match',true);
   try{
-    await authPost('set-password',{current:cur,password:np},true);
-    document.getElementById('set-owner-pass-cur').value='';document.getElementById('set-owner-pass').value='';
-    toast('✓ Password updated');
+    await authPost('set-password',{password:np},true);
+    document.getElementById('set-owner-pass').value='';document.getElementById('set-owner-pass2').value='';
+    toast('✓ Password updated — use it on your next sign-in');
   }catch(e){toast(e.message||'Could not update the password',true);}
 };
 window.toggleMarkStaff=function(){
@@ -3709,6 +3793,19 @@ window.saRestoreBiz=async function(bizId,bizName){
   setLoading(false);
 };
 
+// An owner who forgot the password: the super admin sets a new one (nobody can read the old one)
+window.saResetOwnerPass=async function(bizId,bizName){
+  var np=prompt('New owner password for "'+bizName+'" (min 4 characters):');
+  if(np==null)return;
+  if(np.trim().length<4)return toast('Password must be at least 4 characters',true);
+  setLoading(true,'Saving…');
+  try{
+    var d=await authPost('sa-owner-password',{bizId:bizId,password:np.trim()},true);
+    setLoading(false);
+    alert('New password set for '+bizName+'.\n\nOwner username: '+(d.username||'—')+'\nPassword: '+np.trim()+'\n\nDevices already signed in stay signed in.');
+  }catch(e){setLoading(false);toast(e.status===401?'Please log out of super admin and sign in again':(e.message||'Could not reset'),true);}
+};
+
 // Which devices have signed in through the new logins (security update): owner / staff / kiosk
 function saDevicesHtml(list){
   if(!list.length)return '<div style="margin-top:6px;font-size:11px;color:var(--red);">🔐 No device signed in since the security update</div>';
@@ -3794,6 +3891,8 @@ window.saLoadDashboard=async function(){
           +'<div style="font-size:12px;color:var(--muted);">'+(b.location||'')+'</div></div>'
           +'<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;">'
           +'<div style="font-size:11px;color:var(--muted);">Code: <strong>'+(b.companyCode||'—')+'</strong></div>'
+          +'<div style="font-size:11px;color:var(--muted);">Owner login: <strong>'+ksEsc(b.ownerUser||'—')+'</strong></div>'
+          +'<button class="sa-biz-btn" data-action="resetpw" data-id="'+b.id+'" data-name="'+( b.name||'').replace(/"/g,'&quot;')+'" style="background:none;border:1px solid var(--muted);color:var(--text);border-radius:8px;padding:3px 10px;font-size:11px;cursor:pointer;font-weight:700;">🔑 Reset password</button>'
           +actionBtn
           +'</div></div>'
           +'<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">'
@@ -3823,6 +3922,7 @@ window.saLoadDashboard=async function(){
       var name=btn.dataset.name;
       if(action==='archive') saArchiveBiz(id,name);
       else if(action==='restore') saRestoreBiz(id,name);
+      else if(action==='resetpw') saResetOwnerPass(id,name);
     };
   }catch(e){toast('Error loading dashboard: '+e.message,true);}
 }
@@ -5073,7 +5173,7 @@ const DK_TITLES={today:'Today',attendance:'Attendance',analytics:'Analytics',req
 function deskShell(){
   dkEl('desk').innerHTML=`<aside class="dk-rail">
     <div class="dk-logo"><div class="dk-mark">AP</div><div><b>AttendPro</b><small>Owner desk</small></div></div>
-    <div class="dk-shop"><div class="dk-st"><span>● ONLINE</span><span>${ksEsc(APP_VERSION)}</span></div><b>${ksEsc(biz.name||'')}</b><span>Shop opens ${ksEsc(settings.punchInTime||'10:00')}</span></div>
+    <div class="dk-shop"><div class="dk-st"><span>● ONLINE</span><span>${ksEsc(APP_VERSION)}</span></div><b>${ksEsc(biz.name||'')}</b><span>Shop opens ${ksEsc(settings.punchInTime||'10:00')}</span><button class="dk-link" id="dk-switch" hidden onclick="openBizSwitcher()" style="justify-self:start;">⇄ Switch business</button></div>
     <div id="dk-nav"></div>
     <div class="dk-bottom"><button class="dk-qp" onclick="deskQuickPunch()">＋ Quick punch</button>
       <button class="dk-link" onclick="deskClassic(true)">Use classic view</button></div>
@@ -5088,7 +5188,7 @@ function deskShell(){
     <button class="dk-tb" onclick="ownerLogout()">Logout</button></div>
     <div class="dk-page" id="dk-page"></div></main>
   <aside class="dk-ctx" id="dk-ctx"></aside>`;
-  dkClock();
+  dkClock();showSwitchButtons();
 }
 function dkClock(){const el=dkEl('dk-clock');if(!el)return;const d=new Date();el.textContent='◷ '+d.toLocaleDateString('en-IN',{weekday:'short',day:'numeric',month:'short'})+' · '+dkT12(d.getHours()*60+d.getMinutes());}
 setInterval(()=>{if(DK.on)dkClock();},30000);
@@ -5658,6 +5758,12 @@ body{background:var(--bg);color:var(--text);font-family:var(--fb);min-height:100
 .top-bar{position:sticky;top:0;z-index:50;background:var(--topbar-bg);backdrop-filter:blur(20px);border-bottom:1px solid var(--border);padding:13px 20px;display:flex;align-items:center;justify-content:space-between;gap:10px;}
 .tb-title{font-family:var(--fh);font-size:15px;font-weight:700;}
 .tb-sub{font-size:11px;color:var(--muted);margin-top:1px;}
+.tb-switch{margin-left:4px;border:1px solid var(--accent);background:rgba(245,166,35,.1);color:var(--accent);border-radius:20px;padding:1px 8px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;}
+.tb-switch[hidden]{display:none;}
+.forgot-pw{margin-top:14px;font-size:12px;color:var(--muted);text-align:center;}
+.forgot-pw summary{cursor:pointer;color:var(--accent);font-weight:600;list-style:none;}
+.forgot-pw summary::-webkit-details-marker{display:none;}
+.forgot-pw div{text-align:left;margin-top:8px;line-height:1.6;background:var(--s2);border:1px solid var(--border);border-radius:var(--rs);padding:10px 12px;}
 .tb-title{display:inline-block;vertical-align:middle;}
 .ver-chip{display:inline-block;vertical-align:middle;margin-left:6px;font-size:10px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.12);border:1px solid rgba(245,166,35,.3);border-radius:8px;padding:1px 6px;line-height:1.5;}
 /* tabs */
@@ -6198,7 +6304,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div style="font-family:var(--fh);font-size:28px;font-weight:800;letter-spacing:-1px;margin-bottom:8px;">Manage your staff<br><span style="background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;">the smart way</span></div>
     <div style="color:var(--muted);font-size:14px;line-height:1.6;max-width:320px;margin:0 auto 14px;">Attendance, payroll, leaves & advances — all in one place. Built for small businesses.</div>
-    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.35.0</span>
+    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.36.0</span>
   </div>
   <div class="feature-grid">
     <div class="feature-card"><div class="feature-icon">👁️</div><div class="feature-title">Selfie Proof</div><div class="feature-desc">Anti-proxy attendance with photo verification</div></div>
@@ -6208,9 +6314,9 @@ body.dk-body .sheet{border-radius:20px}
   </div>
   <div style="padding:0 16px 48px;display:flex;flex-direction:column;gap:10px;">
     <button class="btn btn-primary" onclick="showScreen('screen-staff-connect')" style="font-size:16px;padding:16px;">👤 I'm Staff — Join My Company</button>
-    <button class="btn btn-secondary" onclick="showScreen('screen-setup')">🏢 Set Up My Business</button>
+    <button class="btn btn-secondary" onclick="showScreen('screen-device-login')">🔐 Owner Login</button>
     <button class="btn btn-ghost" onclick="showScreen('screen-kiosk-login')" style="font-size:14px;color:var(--text);border:1.5px solid var(--border);">🖥️ Kiosk — Shared Device</button>
-    <button class="btn btn-ghost" onclick="showScreen('screen-device-login')" style="font-size:13px;color:var(--muted);">🔐 Owner on a new device</button>
+    <button class="btn btn-ghost" onclick="showScreen('screen-setup')" style="font-size:13px;color:var(--muted);">🏢 Set Up a New Business</button>
   </div>
 </div>
 
@@ -6280,11 +6386,13 @@ body.dk-body .sheet{border-radius:20px}
   <div style="padding:28px 20px;max-width:360px;margin:0 auto;">
     <div style="font-size:44px;text-align:center;margin-bottom:14px;">🔐</div>
     <div class="section-title" style="text-align:center;">Owner Login</div>
-    <div class="section-sub" style="text-align:center;margin-bottom:24px;">Enter your owner credentials to connect this device to your business.</div>
+    <div class="section-sub" style="text-align:center;margin-bottom:24px;">Sign in with your owner username and password.</div>
     <div class="form-group"><label class="form-label">Owner Username</label><input class="form-input" id="device-owner-user" placeholder="e.g. rahul" autocapitalize="off" autocorrect="off"></div>
     <div class="form-group"><label class="form-label">Password</label><input type="password" class="form-input" id="device-owner-pass" onkeydown="if(event.key==='Enter')deviceLogin()"></div>
-    <button class="btn btn-primary" onclick="deviceLogin()" style="font-size:15px;">Connect Device →</button>
-    <p style="text-align:center;font-size:12px;color:var(--muted);margin-top:14px;">This only needs to be done once per device.</p>
+    <button class="btn btn-primary" onclick="deviceLogin()" style="font-size:15px;">Sign In →</button>
+    <p style="text-align:center;font-size:12px;color:var(--muted);margin-top:14px;">Only once per device — it stays signed in. Linked businesses open from the same sign-in.</p>
+    <details class="forgot-pw"><summary>Forgot password?</summary>
+      <div>• Still signed in on another phone or computer, or in a linked business? Open <b>Settings → Security → Owner Password</b> there and set a new one — the old password isn't needed.<br>• Signed out everywhere? AppCentrik support can set a new password for you.</div></details>
   </div>
 </div>
 
@@ -6418,12 +6526,14 @@ body.dk-body .sheet{border-radius:20px}
     <div class="form-group"><label class="form-label">Username</label><input class="form-input" id="owner-user-inp" autocapitalize="off"></div>
     <div class="form-group"><label class="form-label">Password</label><input type="password" class="form-input" id="owner-pass-inp" onkeydown="if(event.key==='Enter')ownerLogin()"></div>
     <button class="btn btn-primary" onclick="ownerLogin()">Login</button>
+    <details class="forgot-pw"><summary>Forgot password?</summary>
+      <div>• Still signed in on another phone or computer, or in a linked business? Open <b>Settings → Security → Owner Password</b> there and set a new one — the old password isn't needed.<br>• Signed out everywhere? AppCentrik support can set a new password for you.</div></details>
     <div style="margin-top:12px;text-align:center;"><button class="btn btn-ghost btn-sm" style="display:inline-flex;" onclick="backToStaffLogin()">← Staff Login</button></div>
   </div>
   <!-- Owner Panel -->
   <div id="owner-panel-wrap" style="display:none;">
     <div class="top-bar">
-      <div><div class="tb-title" id="owner-biz-title">AttendPro</div><div class="tb-sub">Owner Panel</div></div>
+      <div><div class="tb-title" id="owner-biz-title">AttendPro</div><div class="tb-sub">Owner Panel <button class="tb-switch" id="owner-switch-btn" hidden onclick="openBizSwitcher()">⇄ Switch business</button></div></div>
       <div style="display:flex;align-items:center;gap:8px;">
         <button class="btn btn-ghost btn-sm" onclick="toggleTheme()" id="theme-btn" style="padding:7px 10px;font-size:15px;">☀️</button>
         <button class="btn btn-ghost btn-sm" onclick="openProfile()" style="padding:7px 10px;">👤</button>
@@ -6822,14 +6932,23 @@ body.dk-body .sheet{border-radius:20px}
         </div>
       </details>
       <details class="set-group">
-        <summary><span class="sg-icon">🔐</span><span class="sg-text"><span class="sg-title">Security</span><span class="sg-sub">Owner password</span></span></summary>
+        <summary><span class="sg-icon">🔐</span><span class="sg-text"><span class="sg-title">Security</span><span class="sg-sub">Owner password · linked businesses</span></span></summary>
         <div class="sg-body">
       <div class="card">
-        <div class="card-title">Change Owner Password</div>
-        <div class="form-group"><label class="form-label">Current Password</label><input type="password" class="form-input" id="set-owner-pass-cur" autocomplete="current-password"></div>
-        <div class="form-group"><label class="form-label">New Password</label><input type="password" class="form-input" id="set-owner-pass" autocomplete="new-password"></div>
-        <button class="btn btn-secondary btn-sm" onclick="changeOwnerPass()">Update Password</button>
+        <div class="card-title">Owner Password</div>
+        <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">Forgot it? You're signed in, so just set a new one — the old password isn't needed. Other signed-in devices stay signed in.</p>
+        <div class="form-group"><label class="form-label">New Password (min 4 characters)</label><input type="password" class="form-input" id="set-owner-pass" autocomplete="new-password"></div>
+        <div class="form-group"><label class="form-label">New Password Again</label><input type="password" class="form-input" id="set-owner-pass2" autocomplete="new-password" onkeydown="if(event.key==='Enter')changeOwnerPass()"></div>
+        <button class="btn btn-secondary btn-sm" onclick="changeOwnerPass()">Set New Password</button>
       </div><!-- /card change pass -->
+      <div class="card">
+        <div class="card-title">🔗 Linked Businesses</div>
+        <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">Own more than one business? Link them once with the other business's owner username and password. After that, signing in to any of them on any device lets you switch with <b>⇄ Switch business</b> at the top — no second password.</p>
+        <div id="linked-list"></div>
+        <div class="form-group"><label class="form-label">Other business — owner username</label><input class="form-input" id="link-user" autocapitalize="off" autocorrect="off" autocomplete="off"></div>
+        <div class="form-group"><label class="form-label">Its password</label><input type="password" class="form-input" id="link-pass" autocomplete="off" onkeydown="if(event.key==='Enter')linkBiz()"></div>
+        <button class="btn btn-secondary btn-sm" onclick="linkBiz()">🔗 Link Business</button>
+      </div><!-- /card linked -->
         </div>
       </details>
     </div><!-- /page owner-settings -->
@@ -7210,6 +7329,16 @@ document.querySelectorAll('.sheet-overlay').forEach(el=>{
 </script>
 
 <!-- ══ SHEET: Join Existing Business ══ -->
+<div class="sheet-overlay" id="sheet-switch-biz">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">Switch business</div>
+    <div class="sheet-sub" style="margin-bottom:14px;">Opens the other business — no password needed.</div>
+    <div id="switch-biz-list"></div>
+    <p style="font-size:12px;color:var(--muted);margin:6px 0 14px;">Link or unlink businesses in Settings → Security.</p>
+    <button class="btn btn-secondary" onclick="closeSheet('sheet-switch-biz')">Close</button>
+  </div>
+</div>
 <div class="sheet-overlay" id="sheet-join-biz">
   <div class="sheet">
     <div class="sheet-handle"></div>
@@ -7268,7 +7397,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.35.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.36.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7276,11 +7405,23 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.36.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.36.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔗</span><span>Linked businesses: link your shops once in Settings → Security, then switch between them with ⇄ Switch business at the top — no second password, on any device</span></div>
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>Owner Login is now a main button on the start screen, and it accepts any business's owner login</span></div>
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>Forgot the owner password? While signed in, set a new one in Settings → Security without the old one</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.35.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.35.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔐</span><span>Security update: passwords and PINs are stored scrambled on the AttendPro server only — never on a phone</span></div>

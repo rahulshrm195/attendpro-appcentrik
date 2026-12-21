@@ -10,9 +10,19 @@
 //   POST /auth/kiosk-exit  {pin}            (kiosk session)       → the kiosk PIN is right
 //   POST /auth/register    {name, location?, punchInTime?, username, password, companyCode}
 //                                                            → a new shop + its owner login
-//   POST /auth/set-password  {current, password}   (owner session) → change the owner password
+//   POST /auth/set-password  {password}            (owner session) → new owner password (signed in, so
+//                                                    the old one isn't asked: an owner who forgot it can reset it)
 //   POST /auth/set-kiosk-pin {pin}                 (owner session) → set the kiosk PIN
 //   POST /auth/set-staff-pin {staffId, pin}        (owner session) → set a staff member's PIN
+//   POST /auth/sa-owner-password {bizId, password} (super admin session) → reset a shop's owner password
+// Linked shops (one owner, several businesses, e.g. Amar Furniture + SR Shoes): linked once with the
+// other shop's owner login, then any sign-in to one of them can switch to the others without a password.
+// Stored only where the API reads it: businesses/{biz}/private/links {bizIds: [the other linked shops]}.
+//   POST /auth/link    {username, password}  (owner session) → link the shop with that owner login
+//   POST /auth/unlink  {bizId}               (owner session) → unlink that shop
+//   POST /auth/linked  {}                    (owner session) → {linked: [{id, name, location}]}
+//   POST /auth/switch  {bizId}               (owner session) → signed in as the owner of that linked shop
+// Owner logins and /auth/switch also answer {linked: [...]}.
 // Passwords and PINs are stored only as PBKDF2 hashes (step 3), in documents no phone
 // can read: businesses/{biz}/private/secrets {ownerPass, kioskPin, kioskPinLength},
 // businesses/{biz}/staff_secrets/{sid} {pin}, meta_private/superadmin {password}.
@@ -76,6 +86,11 @@ const ROUTES = {
   '/auth/set-password': setPassword,
   '/auth/set-kiosk-pin': setKioskPin,
   '/auth/set-staff-pin': setStaffPin,
+  '/auth/sa-owner-password': saOwnerPassword,
+  '/auth/link': linkShop,
+  '/auth/unlink': unlinkShop,
+  '/auth/linked': linkedList,
+  '/auth/switch': switchShop,
 };
 
 // ── Routes ──
@@ -89,11 +104,18 @@ async function company(ctx) {
 async function ownerLogin(ctx) {
   const username = str(ctx.body.username, 'username').toLowerCase();
   const password = str(ctx.body.password, 'password', false);
+  const b = await ownerShop(ctx, username, password, ctx.body.bizId);
+  notArchived(b);
+  return grant(ctx, { role: 'owner', biz: b.id }, { business: publicBiz(b), linked: await linkedShops(ctx, b.id) });
+}
+
+// The shop whose owner login this is (wrong tries counted per username), else 401
+async function ownerShop(ctx, username, password, bizId) {
   const key = 'owner:' + username;
   await checkLimit(ctx, key);
   let list;
-  if (ctx.body.bizId != null) {
-    const b = await ctx.db.get(`businesses/${id(ctx.body.bizId)}`);
+  if (bizId != null) {
+    const b = await ctx.db.get(`businesses/${id(bizId)}`);
     list = b ? [b] : [];
   } else {
     list = await ctx.db.list('businesses'); // a handful of shops: compare without case below
@@ -102,9 +124,8 @@ async function ownerLogin(ctx) {
     if (String(b.data.ownerUser || '').toLowerCase() !== username) continue;
     const secrets = await privateSecrets(ctx, b.id);
     if (await secretMatches(password, secrets.ownerPass, b.data.ownerPass)) {
-      notArchived(b);
       await clearLimit(ctx, key);
-      return grant(ctx, { role: 'owner', biz: b.id }, { business: publicBiz(b) });
+      return b;
     }
   }
   await fail(ctx, key);
@@ -200,23 +221,29 @@ async function kioskExit(ctx) {
 
 async function setPassword(ctx) {
   const s = await sessionFrom(ctx, ['owner']);
-  const current = str(ctx.body.current, 'current', false);
-  const password = str(ctx.body.password, 'password', false);
-  if (password.length < 4) throw new AuthError(400, 'bad_request', 'Password must be at least 4 characters');
-  const key = 'setpass:' + s.biz;
-  await checkLimit(ctx, key);
   const b = await ctx.db.get(`businesses/${s.biz}`);
-  const secrets = await privateSecrets(ctx, s.biz);
-  if (!b || !await secretMatches(current, secrets.ownerPass, b.data.ownerPass)) {
-    await fail(ctx, key);
-    throw wrong('Current password is wrong');
-  }
-  await clearLimit(ctx, key);
-  await ctx.db.commit([
-    { set: `businesses/${s.biz}/private/secrets`, data: { ownerPass: await hashSecret(password) }, merge: true },
-    { set: `businesses/${s.biz}`, data: {}, remove: ['ownerPass'] },
-  ]);
+  if (!b) throw new AuthError(404, 'not_found', 'Business not found');
+  await saveOwnerPassword(ctx, b, str(ctx.body.password, 'password', false));
   return { ok: true };
+}
+
+// Super admin: a new password for an owner who forgot theirs (nobody can read the old one)
+async function saOwnerPassword(ctx) {
+  await sessionFrom(ctx, ['superadmin']);
+  const b = await ctx.db.get(`businesses/${id(ctx.body.bizId)}`);
+  if (!b) throw new AuthError(404, 'not_found', 'Business not found');
+  await saveOwnerPassword(ctx, b, str(ctx.body.password, 'password', false));
+  return { ok: true, username: b.data.ownerUser || '' };
+}
+
+async function saveOwnerPassword(ctx, b, password) {
+  if (password.length < 4) throw new AuthError(400, 'bad_request', 'Password must be at least 4 characters');
+  await ctx.db.commit([
+    { set: `businesses/${b.id}/private/secrets`, data: { ownerPass: await hashSecret(password) }, merge: true },
+    { set: `businesses/${b.id}`, data: {}, remove: ['ownerPass'] },
+  ]);
+  // A lock from wrong tries ends with the new password
+  await clearLimit(ctx, 'owner:' + String(b.data.ownerUser || '').toLowerCase());
 }
 
 async function setKioskPin(ctx) {
@@ -241,6 +268,64 @@ async function setStaffPin(ctx) {
     { set: `businesses/${s.biz}/staff/${sid}`, data: {}, remove: ['pin'] },
   ]);
   return { ok: true };
+}
+
+// ── Linked shops ──
+
+async function linkShop(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const username = str(ctx.body.username, 'username').toLowerCase();
+  const other = await ownerShop(ctx, username, str(ctx.body.password, 'password', false));
+  notArchived(other);
+  if (other.id === s.biz) throw new AuthError(400, 'same_business', 'That is this business — enter the other business\'s owner login');
+  // Both shops' groups become one: every shop in it lists all the others
+  const group = [...new Set([s.biz, ...await linksOf(ctx, s.biz), other.id, ...await linksOf(ctx, other.id)])];
+  await ctx.db.commit(group.map((x) => ({ set: `businesses/${x}/private/links`, data: { bizIds: group.filter((y) => y !== x) } })));
+  return { linked: await linkedShops(ctx, s.biz) };
+}
+
+async function unlinkShop(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const target = id(ctx.body.bizId);
+  const group = [s.biz, ...await linksOf(ctx, s.biz)];
+  if (target === s.biz || !group.includes(target)) throw new AuthError(404, 'not_found', 'That business is not linked');
+  const rest = group.filter((x) => x !== target);
+  await ctx.db.commit([
+    ...rest.map((x) => ({ set: `businesses/${x}/private/links`, data: { bizIds: rest.filter((y) => y !== x) } })),
+    { set: `businesses/${target}/private/links`, data: { bizIds: [] } },
+  ]);
+  return { linked: await linkedShops(ctx, s.biz) };
+}
+
+async function linkedList(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  return { linked: await linkedShops(ctx, s.biz) };
+}
+
+async function switchShop(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const target = id(ctx.body.bizId);
+  if (!(await linksOf(ctx, s.biz)).includes(target)) {
+    throw new AuthError(403, 'not_linked', 'That business is not linked — sign in to it with its own owner login');
+  }
+  const b = await ctx.db.get(`businesses/${target}`);
+  if (!b) throw new AuthError(404, 'not_found', 'Business not found');
+  notArchived(b);
+  return grant(ctx, { role: 'owner', biz: b.id }, { business: publicBiz(b), linked: await linkedShops(ctx, b.id) });
+}
+
+async function linksOf(ctx, biz) {
+  const d = await ctx.db.get(`businesses/${biz}/private/links`);
+  return d && Array.isArray(d.data.bizIds) ? d.data.bizIds.filter((x) => x !== biz) : [];
+}
+// The linked shops' names, for the switcher (archived ones left out)
+async function linkedShops(ctx, biz) {
+  const out = [];
+  for (const x of await linksOf(ctx, biz)) {
+    const b = await ctx.db.get(`businesses/${x}`);
+    if (b && !b.data.archived) out.push({ id: b.id, name: b.data.name || '', location: b.data.location || '' });
+  }
+  return out;
 }
 
 // A new shop: the business, its settings and the owner's (hashed) password, then signed in
