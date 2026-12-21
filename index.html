@@ -134,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.41.0';
+const APP_VERSION = 'v1.42.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -472,7 +472,7 @@ async function boot(){
     // has them saved for this business, the app opens from that copy at once and
     // the fresh copy replaces it in the background.
     const bootBiz=BIZ_ID;
-    const fresh=Promise.all([fbGet(p.biz()),fbGet(p.settings()),fbList(p.staff())]).then(([b,sett,st])=>{
+    const fresh=Promise.all([fbGet(p.biz()),fbGet(p.settings()),fetchStaffList()]).then(([b,sett,st])=>{
       if(b&&BIZ_ID===bootBiz){
         biz=b;if(sett)settings=sett;staffArr=st;
         ls.set('ap_biz_cache',biz);ls.set('ap_staff_cache',staffArr);ls.set('ap_settings_cache',settings);ls.set('ap_cache_biz',bootBiz);
@@ -540,10 +540,16 @@ async function boot(){
   showScreen('screen-landing');
 }
 
+// The shop's staff list. A staff phone may read only its own record (database rules), so it loads just that.
+function fetchStaffList(){
+  if(authClaims&&authClaims.role==='staff'&&authClaims.sid)
+    return fbGet(p.staffDoc(authClaims.sid)).then(d=>d?[{id:authClaims.sid,...d}]:[]);
+  return fbList(p.staff());
+}
 // Signed in: load the shop, its settings and staff (fresh), and keep a copy on the phone
 async function loadSignedInBiz(bizId){
   BIZ_ID=bizId;localStorage.setItem('ap_biz_id',bizId);
-  const [b,sett,st]=await Promise.all([fbGet(p.biz()),fbGet(p.settings()),fbList(p.staff())]);
+  const [b,sett,st]=await Promise.all([fbGet(p.biz()),fbGet(p.settings()),fetchStaffList()]);
   if(!b)throw new Error('Business not found');
   biz=b;if(sett)settings=sett;staffArr=st;
   ls.set('ap_biz_cache',biz);ls.set('ap_staff_cache',staffArr);ls.set('ap_settings_cache',settings);ls.set('ap_cache_biz',bizId);
@@ -1068,12 +1074,15 @@ let _inboxListener=null; // real-time listener handle
 
 function openOwnerPanel(){
   {
+    // Signed in: remember it first, so a step below that fails can't leave a half-open panel
+    // that asks for the password again after a refresh. Each step runs on its own.
+    localStorage.setItem('ap_owner_session','1');
     document.getElementById('owner-panel-wrap').style.display='block';
     document.getElementById('owner-biz-title').textContent=biz.name;
-    loadOwnerSettings();renderOwnerToday();populateDropdowns();renderQRCode();ownerPushRefresh();
-    requestNotifPermission();
-    localStorage.setItem('ap_owner_session','1');
-    refreshLinked();
+    [loadOwnerSettings,renderOwnerToday,populateDropdowns,renderQRCode,ownerPushRefresh,requestNotifPermission,refreshLinked].forEach(function(f){
+      try{const r=f();if(r&&r.catch)r.catch(function(e){console.warn('owner panel:',f.name,e);});}
+      catch(e){console.warn('owner panel:',f.name,e);}
+    });
     // Sync theme button icon
     const themeBtn=document.getElementById('theme-btn');
     if(themeBtn) themeBtn.textContent=document.body.classList.contains('light-theme')?'🌙':'☀️';
@@ -1093,9 +1102,10 @@ function openOwnerPanel(){
   }
 }
 window.ownerLogout=function(){
+  // Stop the live Inbox count before signing out (the database refuses it once signed out)
+  if(_inboxListener){_inboxListener();_inboxListener=null;}
   appSignOut();
   document.getElementById('owner-panel-wrap').style.display='none';
-  if(_inboxListener){_inboxListener();_inboxListener=null;}
   // Full clear — so user can switch to any business
   localStorage.removeItem('ap_owner_session');
   localStorage.removeItem('ap_biz_id');
@@ -1149,6 +1159,8 @@ window.openBizSwitcher=function(){
 window.switchBiz=async function(bizId){
   closeSheet('sheet-switch-biz');
   setLoading(true,'Opening…');
+  // The live Inbox count belongs to this shop: stop it before signing in to the other one
+  if(_inboxListener){_inboxListener();_inboxListener=null;}
   try{
     const d=await apiLogin('switch',{bizId},true);
     localStorage.setItem('ap_biz_id',d.business.id);
@@ -4997,13 +5009,13 @@ function showUpdateBanner(ver){
 
 window.applyUpdate=function(){swReloadOnce();};
 
+// Some browsers (older Safari, in-app browsers) answer without a promise, or refuse outside a tap: never an error
 function requestNotifPermission(){
-  if(!('Notification' in window)) return;
-  if(Notification.permission==='default'){
-    Notification.requestPermission().then(p=>{
-      if(p==='granted') toast('✓ Notifications enabled');
-    });
-  }
+  try{
+    if(!('Notification' in window)||Notification.permission!=='default')return;
+    const r=Notification.requestPermission(p=>{if(p==='granted')toast('✓ Notifications enabled');});
+    if(r&&r.catch)r.catch(function(){});
+  }catch(e){}
 }
 
 function sendNotif(title, body, tag='ap-notif'){
@@ -6440,7 +6452,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div class="lp-name">AttendPro</div>
     <div class="lp-tag">Attendance, payroll, leave and advances for your shops.<br>One sign-in for the owner, HR, accountant, staff and the shop kiosk.</div>
-    <span class="lp-ver">v1.41.0</span>
+    <span class="lp-ver">v1.42.0</span>
   </div>
   <div class="lp-form">
     <div class="card">
@@ -7470,7 +7482,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.41.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.42.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7478,11 +7490,22 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.42.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.42.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔐</span><span>Security update: ready for the locked database — each login reaches only its own shop's data, and staff phones load only their own details</span></div>
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>Fixed: an error that could appear right after signing in, which then asked for the password again</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.41.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.41.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>AppCentrik's admin page can change its own password</span></div>
