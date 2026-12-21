@@ -19,6 +19,19 @@
     on the left (`dkSettings`, `dkSetPick`, last section in `ap_set_sel`), only the chosen
     `details.set-group` (open + `.dk-sel`) on the right with its cards in a grid. New settings: add a
     `.card` inside a group's `.sg-body` (or a new `details.set-group`) — both layouts pick it up.
+    Phone app (v1.43.0, screens ≤640px only; tablets and computers unchanged), like the orders app:
+    bottom tabs (owner `#ph-otabs`: Today · Inbox · Payroll · Staff · More; staff `#ph-stabs`: Home ·
+    Requests · History; `phGo`, `phStaffGo`, `phOwnerTab` keeps them in step with `showOwnerTab`), a large
+    title in the top bar (`.ph-ttl`, shrinks on scroll: `body.ph-scrolled`), the shop name above it (tap to
+    switch linked shops), the More page `#owner-more` (Reports, Fix punches, Settings, switch business,
+    Appearance, log out), Appearance + Log out also in the profile sheet; the top-row `#owner-tabs` /
+    `#staff-tabs`, theme and Logout buttons are hidden (`.ph-hide`). Team ticks hide tabs and rows via
+    `data-perm`. Native touches: system font, 16px inputs, 44px targets, press scale, `haptic()` (Android),
+    drag a `.sheet` down to close, Android Back closes the open sheet (one history entry, `phGuard`),
+    `theme-color` follows the theme (`phThemeSync`). All phone CSS is in the "Phone app" block at the end
+    of the main `<style>`. iPhone: keep `black-translucent` WITHOUT `viewport-fit=cover` (the orders app
+    learned that cover leaves an unpaintable strip under the tab bar). `.screen.active` must not animate a
+    transform on phones (it would pin the fixed tab bar to the page instead of the screen).
 - `shared/payroll.js` — THE salary calculation (`calcPayroll`, `cfgForMonth`,
   `salaryCfgFor`, …), pure maths with no database. The app imports it
   (`computePayroll()` in index.html only loads the data) and so does the Worker
@@ -89,9 +102,6 @@
   sheet (`payroll_drafts`: incentive, advance recovery) for an unpaid one.
 
 ## Pending requests (do in the next update, then remove from here)
-- Tab bar runs off the right edge on phones (Payroll/Staff/Settings hidden
-  until swiped): two rows, or a fade + arrow hint. Owner to choose. (QR tab
-  was moved into Settings in v1.22.4, so it is one tab shorter.)
 - Security fix (high priority, in progress): live Firestore rules (checked 2026-12-14)
   allow anyone to read AND write everything under `businesses/` and read `meta/`
   (super admin password). Owner passwords, kiosk/staff PINs are plain text; staff bank
