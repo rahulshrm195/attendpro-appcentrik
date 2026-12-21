@@ -134,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.37.0';
+const APP_VERSION = 'v1.38.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -6029,6 +6029,38 @@ textarea.form-input{resize:none;}
 /* landing */
 .landing-logo{width:72px;height:72px;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;display:flex;align-items:center;justify-content:center;font-family:var(--fh);font-size:26px;font-weight:800;color:#fff;box-shadow:0 0 40px rgba(245,166,35,.35);margin:0 auto 20px;animation:popIn .6s cubic-bezier(.175,.885,.32,1.275) both;}
 .feature-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 16px;margin-bottom:28px;}
+/* Sign-in screen (phones) */
+.lp-hero{padding:40px 24px 18px;text-align:center;}
+.lp-name{font-family:var(--fh);font-size:26px;font-weight:800;letter-spacing:-1px;margin-bottom:6px;}
+.lp-tag{display:none;}
+.lp-ver{display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;box-shadow:0 4px 14px rgba(245,166,35,.35);}
+.lp-form{padding:0 16px 22px;max-width:400px;margin:0 auto;}
+.lp-title{text-align:center;}
+.lp-setup{padding:0 16px 48px;display:flex;flex-direction:column;gap:10px;max-width:400px;margin:0 auto;}
+.setup-wrap{padding:20px;max-width:440px;margin:0 auto;}
+/* Computer (1100px+, like the owner desk): full width, not the phone frame.
+   Sign-in: brand + features on the left, the form on the right. Setup: the three cards side by side. */
+@media(min-width:1100px){
+  #screen-landing,#screen-setup{max-width:none!important;box-shadow:none!important;}
+  #screen-landing.active{display:grid;grid-template-columns:minmax(0,1fr) minmax(440px,38%);grid-template-rows:1fr auto auto 1fr;}
+  #screen-landing::before{content:'';grid-column:1;grid-row:1/-1;border-right:1px solid var(--border);
+    background:radial-gradient(ellipse at 18% 12%,rgba(245,166,35,.16),transparent 55%),radial-gradient(ellipse at 90% 95%,rgba(232,82,42,.12),transparent 50%),var(--s1);}
+  .lp-hero{grid-column:1;grid-row:2;text-align:left;padding:0 clamp(48px,7vw,128px) 30px;}
+  .lp-hero .landing-logo{margin:0 0 24px;width:64px;height:64px;font-size:24px;}
+  .lp-name{font-size:46px;margin-bottom:10px;}
+  .lp-tag{display:block;font-size:17px;line-height:1.65;color:var(--muted);max-width:540px;margin-bottom:20px;}
+  #screen-landing .feature-grid{grid-column:1;grid-row:3;align-self:start;margin:0;padding:0 clamp(48px,7vw,128px);width:min(100%,820px);gap:14px;}
+  #screen-landing .feature-card{padding:18px 16px;}
+  #screen-landing .feature-title{font-size:14px;}
+  #screen-landing .feature-desc{font-size:12px;}
+  .lp-form{grid-column:2;grid-row:2/4;align-self:center;width:100%;max-width:400px;margin:0 auto;padding:0;}
+  .lp-form .card{padding:30px 28px;}
+  .lp-title{font-family:var(--fh);font-size:24px;font-weight:800;text-transform:none;letter-spacing:-.5px;color:var(--text);text-align:left;margin-bottom:20px;}
+  .lp-setup{grid-column:2;grid-row:4;align-self:end;width:100%;max-width:400px;margin:0 auto;padding:0 0 32px;}
+  .setup-wrap{max-width:1120px;padding:40px 32px 56px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 18px;align-items:stretch;}
+  .setup-wrap>.section-title,.setup-wrap>.section-sub{grid-column:1/-1;}
+  .setup-wrap>.btn{grid-column:3;}
+}
 .feature-card{background:var(--s1);border:1px solid var(--border);border-radius:var(--rs);padding:14px 12px;}
 .feature-icon{font-size:22px;margin-bottom:6px;}
 .feature-title{font-family:var(--fh);font-size:13px;font-weight:700;margin-bottom:3px;}
@@ -6337,14 +6369,15 @@ body.dk-body .sheet{border-radius:20px}
      LANDING
 ══════════════════════════════════ -->
 <div class="screen" id="screen-landing">
-  <div style="padding:40px 24px 18px;text-align:center;">
+  <div class="lp-hero">
     <div class="landing-logo">AP</div>
-    <div style="font-family:var(--fh);font-size:26px;font-weight:800;letter-spacing:-1px;margin-bottom:6px;">AttendPro</div>
-    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.37.0</span>
+    <div class="lp-name">AttendPro</div>
+    <div class="lp-tag">Attendance, payroll, leave and advances for your shops.<br>One sign-in for the owner, HR, accountant, staff and the shop kiosk.</div>
+    <span class="lp-ver">v1.38.0</span>
   </div>
-  <div style="padding:0 16px 22px;max-width:400px;margin:0 auto;">
+  <div class="lp-form">
     <div class="card">
-      <div class="card-title" style="text-align:center;">Sign in</div>
+      <div class="card-title lp-title">Sign in</div>
       <div class="form-group"><label class="form-label">Login ID</label><input class="form-input" id="signin-id" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="username" onkeydown="if(event.key==='Enter')document.getElementById('signin-pass').focus()"></div>
       <div class="form-group"><label class="form-label">Password or PIN</label><input type="password" class="form-input" id="signin-pass" autocomplete="current-password" onkeydown="if(event.key==='Enter')signIn()"></div>
       <button class="btn btn-primary" onclick="signIn()" style="font-size:15px;">Sign In →</button>
@@ -6360,7 +6393,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="feature-card"><div class="feature-icon">📋</div><div class="feature-title">Leave Mgmt</div><div class="feature-desc">Staff requests, you approve or reject instantly</div></div>
     <div class="feature-card"><div class="feature-icon">☁️</div><div class="feature-title">Cloud Sync</div><div class="feature-desc">Real-time Firebase sync across all devices</div></div>
   </div>
-  <div style="padding:0 16px 48px;display:flex;flex-direction:column;gap:10px;max-width:400px;margin:0 auto;">
+  <div class="lp-setup">
     <button class="btn btn-ghost" onclick="showScreen('screen-setup')" style="font-size:13px;color:var(--muted);">🏢 Set up a new business</button>
   </div>
 </div>
@@ -6373,7 +6406,7 @@ body.dk-body .sheet{border-radius:20px}
     <div><div class="tb-title">AttendPro</div><div class="tb-sub">One-time setup</div></div>
     <button class="btn btn-ghost btn-sm" onclick="showScreen('screen-landing')">← Back</button>
   </div>
-  <div style="padding:20px;max-width:440px;margin:0 auto;">
+  <div class="setup-wrap">
     <div class="section-title">Setup Your Business</div>
     <div class="section-sub">Takes 2 minutes. Everything can be changed later.</div>
     <div class="card">
@@ -7359,7 +7392,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.37.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.38.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7367,11 +7400,21 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.38.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.38.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🖥️</span><span>On a computer, the sign-in and new-business screens now use the full screen like the owner desk, instead of a narrow phone-sized column</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.37.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.37.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔐</span><span>One sign-in for everyone: Login ID + password. The app knows if it's the owner, HR, an accountant, a manager, staff (username + PIN) or the shop kiosk (company code + kiosk PIN)</span></div>
