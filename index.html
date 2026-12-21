@@ -134,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.42.0';
+const APP_VERSION = 'v1.43.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -509,7 +509,7 @@ async function boot(){
       document.getElementById('owner-panel-wrap').style.display='block';
       document.getElementById('owner-biz-title').textContent=biz.name;
       loadOwnerSettings();renderOwnerToday();populateDropdowns();renderQRCode();ownerPushRefresh();
-      refreshLinked();
+      refreshLinked();phPanelOpened();
       const openQ=new URLSearchParams(location.search).get('open');
       if(openQ){history.replaceState(null,'',location.pathname);setTimeout(()=>openFromNotification(openQ),700);}
       const themeBtn=document.getElementById('theme-btn');
@@ -521,6 +521,7 @@ async function boot(){
         const quickBtn=document.getElementById('quick-inbox-btn');
         if(tab) tab.textContent = pending>0 ? `Inbox (${pending})` : 'Inbox';
         if(quickBtn) quickBtn.textContent = pending>0 ? `📬 Inbox (${pending})` : '📬 Inbox';
+      phBadge('ph-obadge',pending);
         const inboxPage=document.getElementById('owner-inbox');
         if(inboxPage?.classList.contains('active')) renderInbox();
         deskPing();
@@ -673,6 +674,8 @@ window.showStaffTab=function(tab,btn){
   document.querySelectorAll('#staff-tabs .tab').forEach(t=>t.classList.remove('active'));
   if(btn)btn.classList.add('active');
   else document.querySelector('#staff-tabs .tab')?.classList.add('active');
+  document.querySelectorAll('#ph-stabs .ph-tab').forEach(b=>b.classList.toggle('on',b.dataset.tab===tab));
+  window.scrollTo(0,0);
   if(tab==='home'){stopQR();stopCamera();resetPunchSteps();renderStaffStatus();}
   if(tab==='requests')renderStaffRequests();
   if(tab==='history')renderMyHistory();
@@ -989,6 +992,7 @@ function updateStaffReqBadge(){
       let b=tab.querySelector('.tab-badge');
       if(arr.length>0){if(!b){b=document.createElement('span');b.className='tab-badge';tab.appendChild(b);}b.textContent=arr.length;}
       else if(b)b.remove();
+      phBadge('ph-sbadge',arr.length);
     }).catch(()=>{});
 }
 
@@ -1079,7 +1083,7 @@ function openOwnerPanel(){
     localStorage.setItem('ap_owner_session','1');
     document.getElementById('owner-panel-wrap').style.display='block';
     document.getElementById('owner-biz-title').textContent=biz.name;
-    [loadOwnerSettings,renderOwnerToday,populateDropdowns,renderQRCode,ownerPushRefresh,requestNotifPermission,refreshLinked].forEach(function(f){
+    [phPanelOpened,loadOwnerSettings,renderOwnerToday,populateDropdowns,renderQRCode,ownerPushRefresh,requestNotifPermission,refreshLinked].forEach(function(f){
       try{const r=f();if(r&&r.catch)r.catch(function(e){console.warn('owner panel:',f.name,e);});}
       catch(e){console.warn('owner panel:',f.name,e);}
     });
@@ -1094,6 +1098,7 @@ function openOwnerPanel(){
       const quickBtn=document.getElementById('quick-inbox-btn');
       if(tab) tab.textContent = pending>0 ? `Inbox (${pending})` : 'Inbox';
       if(quickBtn) quickBtn.textContent = pending>0 ? `📬 Inbox (${pending})` : '📬 Inbox';
+      phBadge('ph-obadge',pending);
       // Re-render inbox if it's currently open
       const inboxPage=document.getElementById('owner-inbox');
       if(inboxPage?.classList.contains('active')) renderInbox();
@@ -1125,7 +1130,8 @@ window.ownerLogout=function(){
 const linkedShops=()=>ls.get('ap_linked',[])||[];
 function showSwitchButtons(){
   const on=linkedShops().length>0;
-  ['owner-switch-btn','dk-switch'].forEach(id=>{const b=document.getElementById(id);if(b)b.hidden=!on;});
+  ['owner-switch-btn','dk-switch','ph-more-switch'].forEach(id=>{const b=document.getElementById(id);if(b)b.hidden=!on;});
+  const ob=document.getElementById('ph-obiz');if(ob)ob.classList.toggle('sw',on); // phones: tap the shop name to switch
 }
 // Fresh list from the API (a link made on another device shows up here too)
 async function refreshLinked(){
@@ -1236,6 +1242,7 @@ function applyPerms(){
   PERM_KEYS.forEach(k=>b.classList.toggle('p-'+k,!!TEAM&&can(k)));
   const who=document.getElementById('owner-panel-who');
   if(who)who.textContent=TEAM?(TEAM.role||'Team')+' · '+TEAM.name:'Owner Panel';
+  if(document.getElementById('ph-otitle'))phPanelOpened();
   const act=document.querySelector('#owner-panel-wrap .page.active');
   if(act&&OWNER_TAB_PERM[act.id.replace('owner-','')]&&!can(OWNER_TAB_PERM[act.id.replace('owner-','')]))showOwnerTab('today');
   if(typeof DK!=='undefined'&&DK&&DK.on){if(!dkAllowed(DK.v))DK.v='today';deskShell();deskRender();}
@@ -1321,6 +1328,71 @@ function guardTeamActions(){
 }
 
 // ─────────────────────────────────────────────
+//  PHONE APP (≤640px, v1.43.0) — like the orders app: bottom tabs (owner: Today · Inbox · Payroll ·
+//  Staff · More; staff: Home · Requests · History), a large title that shrinks on scroll, the More page
+//  (Reports, Fix punches, Settings, switch business, appearance, log out), haptics on Android,
+//  drag a sheet down to close it, Android's Back closes the open sheet. CSS: "Phone app" block.
+//  Same pages and functions as the classic panel; team ticks hide tabs and rows (data-perm).
+// ─────────────────────────────────────────────
+const PHONE=window.matchMedia('(max-width:640px)');
+const PH_TITLES={today:'Today',inbox:'Inbox',reports:'Reports',fix:'Fix punches',payroll:'Payroll',staff:'Staff',settings:'Settings',more:'More'};
+const PH_FROM_MORE={reports:1,fix:1,settings:1};
+function haptic(ms){try{if(PHONE.matches&&navigator.vibrate)navigator.vibrate(ms||10);}catch(e){}}
+function phBadge(id,n){const b=document.getElementById(id);if(!b)return;b.hidden=!(n>0);b.textContent=n>9?'9+':String(n||'');}
+function phOwnerTab(tab){
+  const t=document.getElementById('ph-otitle');if(t)t.textContent=PH_TITLES[tab]||'';
+  const back=document.getElementById('ph-oback');if(back)back.hidden=!PH_FROM_MORE[tab];
+  const sel=PH_FROM_MORE[tab]||tab==='more'?'more':tab;
+  document.querySelectorAll('#ph-otabs .ph-tab').forEach(b=>b.classList.toggle('on',b.dataset.tab===sel));
+  const name=(biz&&biz.name)||'AttendPro',who=TEAM?(TEAM.role||'Team')+' · '+TEAM.name:'Owner';
+  const set=(id,v)=>{const e=document.getElementById(id);if(e)e.textContent=v;};
+  set('ph-obiz',name+(TEAM?' · '+(TEAM.role||'Team'):''));
+  set('ph-me-name',name);set('ph-me-role',who);set('ph-me-av',name.charAt(0).toUpperCase());
+  if(PHONE.matches)window.scrollTo(0,0);
+}
+// The phone header for whichever page is open (after sign-in, a reopen, or a team login's ticks change)
+function phPanelOpened(){const a=document.querySelector('#owner-panel-wrap .page.active');phOwnerTab(a?a.id.replace('owner-',''):'today');}
+window.phGo=function(tab){haptic(8);showOwnerTab(tab,null);};
+window.phStaffGo=function(tab){haptic(8);showStaffTab(tab,document.querySelector('#staff-tabs .tab[onclick*="\''+tab+'\'"]'));};
+// Large title → slim bar once the page scrolls
+window.addEventListener('scroll',function(){document.body.classList.toggle('ph-scrolled',PHONE.matches&&window.scrollY>24);},{passive:true});
+// Android's Back closes the open sheet instead of leaving the app (one history entry while any is open)
+let phGuard=false,phSkipPop=false;
+const phOpenSheets=()=>[...document.querySelectorAll('.sheet-overlay.open')];
+const phSheetsMO=new MutationObserver(function(){
+  const open=phOpenSheets().length>0;
+  if(open&&!phGuard){phGuard=true;history.pushState({apSheet:1},'');}
+  else if(!open&&phGuard){phGuard=false;phSkipPop=true;history.back();}
+});
+document.querySelectorAll('.sheet-overlay').forEach(function(el){phSheetsMO.observe(el,{attributes:true,attributeFilter:['class']});});
+window.addEventListener('popstate',function(){
+  if(phSkipPop){phSkipPop=false;return;}
+  if(!phGuard)return;
+  phGuard=false;
+  const L=phOpenSheets();if(L.length)L[L.length-1].classList.remove('open');
+});
+// Drag a sheet down by its top to close it
+let phDrag=null;
+document.addEventListener('touchstart',function(e){
+  const sh=e.target.closest&&e.target.closest('.sheet-overlay.open .sheet');
+  if(!sh||!PHONE.matches||sh.scrollTop>0)return;
+  if(e.touches[0].clientY-sh.getBoundingClientRect().top>64)return;
+  phDrag={sh:sh,y0:e.touches[0].clientY,dy:0};sh.classList.add('ph-drag');
+},{passive:true});
+document.addEventListener('touchmove',function(e){
+  if(!phDrag)return;
+  phDrag.dy=Math.max(0,e.touches[0].clientY-phDrag.y0);
+  phDrag.sh.style.transform='translateY('+phDrag.dy+'px)';
+},{passive:true});
+document.addEventListener('touchend',function(){
+  if(!phDrag)return;
+  const sh=phDrag.sh,dy=phDrag.dy;phDrag=null;
+  sh.classList.remove('ph-drag');sh.classList.add('ph-back');sh.style.transform='';
+  setTimeout(function(){sh.classList.remove('ph-back');},220);
+  if(dy>90){const ov=sh.closest('.sheet-overlay');if(ov)ov.classList.remove('open');haptic(8);}
+});
+
+// ─────────────────────────────────────────────
 //  OWNER TABS
 // ─────────────────────────────────────────────
 window.showOwnerTab=function(tab,btn){
@@ -1328,7 +1400,9 @@ window.showOwnerTab=function(tab,btn){
   document.querySelectorAll('#owner-panel-wrap .page').forEach(pg=>pg.classList.remove('active'));
   document.getElementById('owner-'+tab).classList.add('active');
   document.querySelectorAll('#owner-tabs .tab').forEach(b=>b.classList.remove('active'));
+  btn=btn||document.querySelector('#owner-tabs .tab[onclick*="\''+tab+'\'"]');
   if(btn)btn.classList.add('active');
+  phOwnerTab(tab);
   if(tab==='today')renderOwnerToday();
   if(tab==='inbox')renderInbox();
   if(tab==='reports')renderReport();
@@ -3591,15 +3665,21 @@ window.toggleTheme=function(){
   localStorage.setItem('ap_theme', isLight ? 'light' : 'dark');
   const btn=document.getElementById('theme-btn');
   if(btn) btn.textContent = isLight ? '🌙' : '☀️';
-  // Update PWA theme-color meta
-  const meta=document.querySelector('meta[name="theme-color"]');
-  if(meta) meta.content = isLight ? '#f0f2f5' : '#0a0a0f';
+  phThemeSync();
 };
+// The phone's status bar and the "Appearance" labels follow the theme
+function phThemeSync(){
+  const light=document.body.classList.contains('light-theme');
+  const meta=document.querySelector('meta[name="theme-color"]');
+  if(meta) meta.content = light ? '#f0f2f5' : '#0a0a0f';
+  document.querySelectorAll('.ph-theme-val').forEach(e=>{e.textContent=light?'Light':'Dark';});
+}
 // Apply saved theme on load (runs immediately — body exists at this point)
 (function(){
   if(localStorage.getItem('ap_theme')==='light'){
     document.body.classList.add('light-theme');
   }
+  phThemeSync();
 })();
 
 window.shareCompanyCode=function(){
@@ -4940,6 +5020,7 @@ function parseTime12(t){
   return[h,m];
 }
 function toast(msg,err=false){
+  haptic(err?25:10);
   const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';
   t.style.borderColor=err?'var(--red)':'var(--green)';t.style.color=err?'var(--red)':'var(--green)';
   clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',3000);
@@ -6443,6 +6524,75 @@ body.dk-body .sheet{border-radius:20px}
 @media (max-width:1380px){#desk{grid-template-columns:216px minmax(0,1fr) 0}#desk .dk-ctx{display:none}#desk.dk-ctxwide{grid-template-columns:216px minmax(0,1fr) 300px}#desk.dk-ctxwide .dk-ctx{display:block}.dk-kbtn span{display:none}.dk-kbtn{min-width:0}}
 @media (max-width:1250px){#desk #dk-det>.dk-ch{position:static;box-shadow:none}.dk-payg{grid-template-columns:minmax(0,1fr)}.dk-det{position:static;max-height:none}.dk-clock{display:none}}
 
+/* ══ Phone app (≤640px, v1.43.0): bottom tabs, large titles, More page, native touches.
+   Like the orders app. Tablets and computers are untouched (everything is inside this block). ══ */
+.ph-ttl,.ph-tabs,#owner-more .ph-me{display:none}
+@media (max-width:640px){
+  :root{--fh:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Segoe UI",Roboto,"Helvetica Neue",system-ui,sans-serif;--fb:var(--fh);--spring:cubic-bezier(.3,1.4,.5,1)}
+  body{-webkit-text-size-adjust:100%;}
+  /* no transform on screens: the bars below are fixed to the phone's screen, not the page */
+  .screen.active{animation:phFade .22s ease both}
+  @keyframes phFade{from{opacity:0}to{opacity:1}}
+  .ph-hide{display:none!important}
+  #owner-tabs,#staff-tabs{display:none!important}
+  /* header: a large title that shrinks to a slim bar on scroll */
+  #owner-panel-wrap>.top-bar,#screen-staff>.top-bar{padding:10px 16px 10px;align-items:flex-end;border-bottom-color:transparent;transition:border-color .2s,padding .2s}
+  body.ph-scrolled #owner-panel-wrap>.top-bar,body.ph-scrolled #screen-staff>.top-bar{border-bottom-color:var(--border);padding-top:8px;padding-bottom:8px}
+  .ph-ttl{display:block;min-width:0;flex:1}
+  .ph-ttl small{display:block;font-size:13px;font-weight:600;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ph-ttl small.sw{color:var(--accent);cursor:pointer}.ph-ttl small.sw::after{content:' ⇄'}
+  .ph-ttl b{display:block;font-size:31px;font-weight:800;letter-spacing:-.6px;line-height:1.15;transition:font-size .2s}
+  body.ph-scrolled .ph-ttl b{font-size:19px;letter-spacing:-.2px}
+  body.ph-scrolled .ph-ttl small{display:none}
+  .ph-back{display:block;border:0;background:none;color:var(--accent);font:600 16px var(--fb);padding:2px 0 4px;margin-left:-2px}
+  .ph-back[hidden]{display:none}
+  #screen-staff .tb-title{font-size:31px;font-weight:800;letter-spacing:-.6px;line-height:1.15;transition:font-size .2s}
+  body.ph-scrolled #screen-staff .tb-title{font-size:19px}
+  #screen-staff .tb-sub{font-size:13px;font-weight:600}
+  #screen-staff .top-bar .ver-chip{display:none}
+  .ph-avatar{width:40px;height:40px;min-height:0!important;border-radius:50%!important;padding:0!important;display:grid;place-items:center;font-size:17px;flex-shrink:0}
+  /* bottom tabs */
+  .ph-tabs{position:fixed;left:0;right:0;bottom:0;z-index:500;display:flex;padding:6px 4px calc(8px + env(safe-area-inset-bottom));
+    background:var(--topbar-bg);-webkit-backdrop-filter:blur(20px) saturate(1.6);backdrop-filter:blur(20px) saturate(1.6);border-top:1px solid var(--border)}
+  .ph-tab{flex:1;min-width:0;position:relative;display:flex;flex-direction:column;align-items:center;gap:3px;padding:3px 0;border:0;background:none;color:var(--muted);font:600 11px var(--fb);min-height:50px;cursor:pointer}
+  .ph-tab .pill{width:58px;height:30px;border-radius:15px;display:grid;place-items:center;transition:background .2s}
+  .ph-tab svg{width:23px;height:23px}
+  .ph-tab.on{color:var(--accent)}
+  .ph-tab.on .pill{background:color-mix(in srgb,var(--accent) 17%,transparent)}
+  .ph-tab .bdg{position:absolute;top:0;left:calc(50% + 6px);min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--red);color:#fff;font-size:11px;font-weight:700;line-height:18px;text-align:center}
+  .ph-tab .bdg[hidden]{display:none}
+  #owner-panel-wrap,#screen-staff{padding-bottom:calc(86px + env(safe-area-inset-bottom))}
+  #toast{bottom:calc(92px + env(safe-area-inset-bottom))!important;max-width:calc(100vw - 32px);white-space:normal!important;text-align:center}
+  /* More page: grouped rows like iOS Settings */
+  #owner-more{padding:6px 16px 0}
+  #owner-more .ph-me{display:flex;align-items:center;gap:12px;width:100%;padding:14px;margin:4px 0 18px;border:1px solid var(--border);border-radius:16px;background:var(--s1);color:var(--text);text-align:left;cursor:pointer}
+  .ph-me-av{width:50px;height:50px;border-radius:50%;display:grid;place-items:center;flex-shrink:0;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font:800 20px var(--fh)}
+  .ph-me-t{flex:1;min-width:0}.ph-me-t b{display:block;font-size:17px}.ph-me-t small{display:block;font-size:13px;color:var(--muted);margin-top:2px}
+  .ph-group{background:var(--s1);border:1px solid var(--border);border-radius:14px;overflow:hidden;margin:0 0 18px}
+  .ph-row{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;padding:10px 14px;border:0;border-bottom:1px solid var(--border);background:none;color:var(--text);font:500 16px var(--fb);text-align:left;cursor:pointer}
+  .ph-row:last-child{border-bottom:0}
+  .ph-row[hidden]{display:none}
+  .ph-row .ic{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;font-size:16px;background:var(--s2);flex-shrink:0}
+  .ph-row .chev,.ph-me .chev{margin-left:auto;color:var(--muted);font-size:20px;line-height:1}
+  .ph-row .val{margin-left:auto;color:var(--muted);font-size:15px}
+  .ph-row.red{color:var(--red)}
+  /* text boxes 16px: iPhone doesn't zoom in; comfortable touch targets */
+  .form-input,select.form-input,textarea.form-input,input,select,textarea{font-size:16px}
+  .btn{min-height:44px}.btn-sm{min-height:40px}.btn-xs{min-height:34px}
+  button,.tab,.ph-tab,.ph-row,.pin-key,.btn{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
+  :is(.btn,.ph-tab,.ph-row,.ph-me,.ph-back,.pin-key,.ks-staff-card):active{transform:scale(.96)}
+  :is(.btn,.ph-tab,.ph-row,.ph-me,.pin-key){transition:transform .15s var(--spring),background .2s,color .2s,border-color .2s}
+  /* sheets: full width from the bottom, drag the top down to close */
+  .sheet{max-width:none;border-radius:24px 24px 0 0;padding-bottom:calc(28px + env(safe-area-inset-bottom));overscroll-behavior:contain}
+  .sheet-handle{width:40px;height:5px;margin-bottom:18px}
+  .sheet.ph-drag{animation:none;transition:none}
+  .sheet.ph-back{transition:transform .2s ease}
+  .scroll-list{overscroll-behavior:contain}
+}
+@media (max-width:640px) and (prefers-reduced-motion:reduce){
+  .screen.active,.sheet{animation:none}
+  :is(.btn,.ph-tab,.ph-row,.ph-me,.pin-key):active{transform:none}
+}
 </style>
 <!-- ══════════════════════════════════
      LANDING
@@ -6452,7 +6602,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div class="lp-name">AttendPro</div>
     <div class="lp-tag">Attendance, payroll, leave and advances for your shops.<br>One sign-in for the owner, HR, accountant, staff and the shop kiosk.</div>
-    <span class="lp-ver">v1.42.0</span>
+    <span class="lp-ver">v1.43.0</span>
   </div>
   <div class="lp-form">
     <div class="card">
@@ -6515,8 +6665,8 @@ body.dk-body .sheet{border-radius:20px}
   <div class="top-bar">
     <div><div class="tb-title" id="staff-top-name">Staff</div><div class="tb-sub" id="staff-top-biz">AttendPro</div></div>
     <div style="display:flex;align-items:center;gap:8px;">
-      <button class="btn btn-ghost btn-sm" onclick="openProfile()" style="padding:7px 10px;">👤</button>
-      <button class="btn btn-ghost btn-sm" onclick="staffLogout()">Logout</button>
+      <button class="btn btn-ghost btn-sm ph-avatar" onclick="openProfile()" style="padding:7px 10px;" aria-label="Profile">👤</button>
+      <button class="btn btn-ghost btn-sm ph-hide" onclick="staffLogout()">Logout</button>
     </div>
   </div>
   <div class="tabs" id="staff-tabs">
@@ -6524,6 +6674,11 @@ body.dk-body .sheet{border-radius:20px}
     <button class="tab" onclick="showStaffTab('requests',this)" id="staff-req-tab">Requests</button>
     <button class="tab" onclick="showStaffTab('history',this)">History</button>
   </div>
+  <nav class="ph-tabs" id="ph-stabs" aria-label="Sections">
+    <button class="ph-tab" data-tab="home" onclick="phStaffGo('home')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 4l9 7"/><path d="M5 10v10h14V10"/></svg></span>Home</button>
+    <button class="ph-tab" data-tab="requests" onclick="phStaffGo('requests')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H5.2L4 17.2z"/><path d="M8 9h8M8 12h5"/></svg></span>Requests<span class="bdg" id="ph-sbadge" hidden></span></button>
+    <button class="ph-tab" data-tab="history" onclick="phStaffGo('history')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4"/></svg></span>History</button>
+  </nav>
   <!-- HOME -->
   <div class="page active" id="staff-home">
     <div style="text-align:center;padding:20px 0 14px;">
@@ -6598,11 +6753,12 @@ body.dk-body .sheet{border-radius:20px}
   <!-- Owner Panel -->
   <div id="owner-panel-wrap" style="display:none;">
     <div class="top-bar">
-      <div><div class="tb-title" id="owner-biz-title">AttendPro</div><div class="tb-sub"><span id="owner-panel-who">Owner Panel</span> <button class="tb-switch" id="owner-switch-btn" hidden onclick="openBizSwitcher()">⇄ Switch business</button></div></div>
+      <div class="ph-hide"><div class="tb-title" id="owner-biz-title">AttendPro</div><div class="tb-sub"><span id="owner-panel-who">Owner Panel</span> <button class="tb-switch" id="owner-switch-btn" hidden onclick="openBizSwitcher()">⇄ Switch business</button></div></div>
+      <div class="ph-ttl"><button class="ph-back" id="ph-oback" hidden onclick="phGo('more')">‹ More</button><small id="ph-obiz" onclick="if(this.classList.contains('sw'))openBizSwitcher()"></small><b id="ph-otitle">Today</b></div>
       <div style="display:flex;align-items:center;gap:8px;">
-        <button class="btn btn-ghost btn-sm" onclick="toggleTheme()" id="theme-btn" style="padding:7px 10px;font-size:15px;">☀️</button>
-        <button class="btn btn-ghost btn-sm" onclick="openProfile()" style="padding:7px 10px;">👤</button>
-        <button class="btn btn-ghost btn-sm" onclick="ownerLogout()">Logout</button>
+        <button class="btn btn-ghost btn-sm ph-hide" onclick="toggleTheme()" id="theme-btn" style="padding:7px 10px;font-size:15px;">☀️</button>
+        <button class="btn btn-ghost btn-sm ph-avatar" onclick="openProfile()" style="padding:7px 10px;" aria-label="Profile">👤</button>
+        <button class="btn btn-ghost btn-sm ph-hide" onclick="ownerLogout()">Logout</button>
       </div>
     </div>
     <div class="tabs" id="owner-tabs">
@@ -6801,6 +6957,23 @@ body.dk-body .sheet{border-radius:20px}
       </div></div>
     </div>
     <!-- SETTINGS -->
+    <!-- MORE (phones: the last bottom tab) -->
+    <div class="page" id="owner-more">
+      <button class="ph-me" onclick="openProfile()"><span class="ph-me-av" id="ph-me-av">A</span><span class="ph-me-t"><b id="ph-me-name">—</b><small id="ph-me-role">Owner</small></span><span class="chev">›</span></button>
+      <div class="ph-group">
+        <button class="ph-row" onclick="phGo('reports')"><span class="ic">📊</span>Reports<span class="chev">›</span></button>
+        <button class="ph-row" data-perm="punches" onclick="phGo('fix')"><span class="ic">🛠️</span>Fix punches<span class="chev">›</span></button>
+        <button class="ph-row" data-perm="punches" onclick="phGo('settings')"><span class="ic">⚙️</span>Settings<span class="chev">›</span></button>
+      </div>
+      <div class="ph-group">
+        <button class="ph-row" id="ph-more-switch" hidden onclick="openBizSwitcher()"><span class="ic">⇄</span>Switch business<span class="chev">›</span></button>
+        <button class="ph-row" onclick="toggleTheme()"><span class="ic">🌓</span>Appearance<span class="val ph-theme-val">Dark</span></button>
+        <button class="ph-row" onclick="openProfile()"><span class="ic">🔔</span>Notifications &amp; What's New<span class="chev">›</span></button>
+      </div>
+      <div class="ph-group">
+        <button class="ph-row red" onclick="ownerLogout()"><span class="ic">⎋</span>Log out</button>
+      </div>
+    </div>
     <div class="page" id="owner-settings">
       <p style="font-size:12px;color:var(--muted);margin:2px 4px 12px;">Tap a section to open it.</p>
       <details class="set-group" data-perm="owner">
@@ -7050,6 +7223,13 @@ body.dk-body .sheet{border-radius:20px}
         </div>
       </details>
     </div><!-- /page owner-settings -->
+    <nav class="ph-tabs" id="ph-otabs" aria-label="Sections">
+      <button class="ph-tab" data-tab="today" onclick="phGo('today')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span>Today</button>
+      <button class="ph-tab" data-tab="inbox" data-perm="inbox" onclick="phGo('inbox')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H5.2L4 17.2z"/><path d="M8 9h8M8 12h5"/></svg></span>Inbox<span class="bdg" id="ph-obadge" hidden></span></button>
+      <button class="ph-tab" data-tab="payroll" data-perm="money" onclick="phGo('payroll')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="13" rx="2"/><circle cx="12" cy="12.5" r="3"/></svg></span>Payroll</button>
+      <button class="ph-tab" data-tab="staff" onclick="phGo('staff')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17" cy="9" r="2.5"/></svg></span>Staff</button>
+      <button class="ph-tab" data-tab="more" onclick="phGo('more')"><span class="pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></span>More</button>
+    </nav>
   </div><!-- /owner-panel-wrap -->
   <div id="desk" hidden></div>
 </div><!-- /screen-owner -->
@@ -7482,19 +7662,36 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.42.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.43.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
       <div><div style="font-size:14px;font-weight:600;">🔔 Notifications</div><div style="font-size:11px;color:var(--muted);margin-top:2px;" id="notif-status-text">Tap to enable</div></div>
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
+    <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
+      <div><div style="font-size:14px;font-weight:600;">🌓 Appearance</div><div style="font-size:11px;color:var(--muted);margin-top:2px;" class="ph-theme-val">Dark</div></div>
+      <button class="btn btn-ghost btn-sm" style="width:auto;" onclick="toggleTheme()">Switch</button>
+    </div>
+    <button class="btn btn-ghost" id="profile-logout" style="margin-bottom:18px;color:var(--red);border-color:var(--red);" onclick="closeSheet('sheet-profile');(document.getElementById('screen-staff').classList.contains('active')?staffLogout:ownerLogout)()">⎋ Log out</button>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.43.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.43.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">📱</span><span>A real phone app look: tabs at the bottom (Today · Inbox · Payroll · Staff · More; staff: Home · Requests · History), large titles, and a More page for Reports, Fix punches, Settings, appearance and log out</span></div>
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>Linked businesses: tap the shop name above the title to switch</span></div>
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>Drag a pop-up down to close it; Android's Back button closes it too; a short buzz on taps and messages (Android)</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.42.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.42.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔐</span><span>Security update: ready for the locked database — each login reaches only its own shop's data, and staff phones load only their own details</span></div>
