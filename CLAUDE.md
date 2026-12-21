@@ -49,6 +49,21 @@
   new sign-in for the other shop → page reload (`switchBiz`), so no state from the old shop is kept.
   Owner password: a signed-in owner sets a new one without the old (`/auth/set-password {password}`);
   super admin can reset any shop's owner password (`/auth/sa-owner-password`, "🔑 Reset password").
+- One sign-in (v1.37.0): the start screen (`screen-landing`) is the only login form, Login ID +
+  password → `/auth/login`, which works out who it is: owner (owner username), team login, staff
+  (username + 4-digit PIN) or kiosk (company code + kiosk PIN). Same login in two places → 409
+  `choose` with `choices` and the form shows "which one?" buttons (`signIn(bizId, as)`).
+  `openSignedIn()` opens the right screen. The old /auth/owner|staff|kiosk stay for older app versions.
+- Team logins (v1.37.0): HR, accountant, manager… made by the owner in Settings → Team Logins
+  (`renderTeam`, `teamEdit`, `/auth/team-save`, `/auth/team-delete`). Stored at
+  `businesses/{biz}/team/{tid} {name, username, role, perms, active}`, password hash at
+  `team_secrets/{tid}`; signed in as `{role:'team', biz, tid}`. perms: punches, leave, staff, payroll,
+  advances, bank, salary (presets HR / Accountant / Manager fill the ticks); viewing attendance is
+  always allowed; everything else is owner-only. They get the owner panel with `TEAM` set: parts
+  marked `data-perm="<key>"` are hidden by CSS (keys also owner, money, pay, inbox — see `can()`),
+  actions are refused by `guardTeamActions()` (add new owner/permissioned window functions there),
+  desk pages by `dkAllowed()`. Ticks are read again at start-up (`checkTeamLogin`); the API reads
+  them on every call (`sessionWith`).
 - `mcp/` — AttendPro MCP server for Hermes (v1.33.0), like the orders and LathePro ones:
   Node 20+, `@modelcontextprotocol/sdk`, `zod`; `server.js` (tools: today, list_staff,
   attendance, day_record, fix_punch, remove_session, autofix_double_taps, payroll,
@@ -86,6 +101,10 @@
      the Oct 10 2026 ruleset stays in the console history for a one-click rollback.
      Wait until super admin shows every shop's devices signed in since the update. Rules: private/
      secrets, staff_secrets, auth_limits, meta_private closed to phones; staff_bank owner-only.
+     Team logins (v1.37.0): role 'team' may write only what its ticks allow — read
+     `get(businesses/$(biz)/team/$(request.auth.token.tid)).data` (active, perms); staff_bank needs
+     'bank'; team, team_secrets and private/links closed to team logins (owner reads team).
+     Until then the team limits are kept by the app only.
 - Easier AM/PM reading in time lists (e.g. "9:13 pm" vs "9:13 am").
 - Optional: advances report per staff per month.
 - SR Shoes sent a second email about an issue — owner will forward it.

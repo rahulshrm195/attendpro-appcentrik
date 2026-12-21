@@ -1,6 +1,12 @@
 // AttendPro logins, checked by the API instead of on the phone (security fix, step 1).
 //
 // Every route here answers the app in the browser (CORS) and needs no API key:
+//   POST /auth/login       {id, password, bizId?, as?}         → ONE sign-in for everyone (v1.37.0): the
+//        Login ID + password says who it is — owner (owner username + password), team member
+//        (HR, accountant, manager: their login ID + password), staff (username + 4-digit PIN) or the
+//        shop kiosk (company code + kiosk PIN). If it fits in more than one place (rare), the answer is
+//        409 {error:{code:'choose'}, choices:[{bizId, name, as}]}: send again with that bizId and as.
+//   (The older /auth/owner, /auth/staff, /auth/kiosk stay for app versions before v1.37.0.)
 //   POST /auth/company     {companyCode}                       → the shop's public details
 //   POST /auth/owner       {username, password, bizId?}        → owner login
 //   POST /auth/staff       {companyCode|bizId, username, pin}  → staff login
@@ -23,6 +29,12 @@
 //   POST /auth/linked  {}                    (owner session) → {linked: [{id, name, location}]}
 //   POST /auth/switch  {bizId}               (owner session) → signed in as the owner of that linked shop
 // Owner logins and /auth/switch also answer {linked: [...]}.
+// Team logins (HR, accountant, manager…), made by the owner in Settings → Team Logins:
+//   businesses/{biz}/team/{tid} {name, username, role, perms, active}, password hash at
+//   businesses/{biz}/team_secrets/{tid} {pass}. perms ⊂ TEAM_PERMS; viewing attendance is always allowed.
+//   Signed in as {role:'team', biz, tid}; what they may do is read from the team document each time.
+//   POST /auth/team-save   {id?, name, username, role, perms, active, password?} (owner) → {id}
+//   POST /auth/team-delete {id}                                                  (owner)
 // Passwords and PINs are stored only as PBKDF2 hashes (step 3), in documents no phone
 // can read: businesses/{biz}/private/secrets {ownerPass, kioskPin, kioskPinLength},
 // businesses/{biz}/staff_secrets/{sid} {pin}, meta_private/superadmin {password}.
@@ -49,8 +61,10 @@ const SESSION_SECS = 180 * 24 * 3600; // kiosks stay signed in for months; signi
 const TOKEN_AUD = 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit';
 
 export class AuthError extends Error {
-  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+  constructor(status, code, message, extra) { super(message); this.status = status; this.code = code; this.extra = extra; }
 }
+// What a team login can be allowed to do (besides viewing attendance), in the order the app shows them
+export const TEAM_PERMS = ['punches', 'leave', 'staff', 'payroll', 'advances', 'bank', 'salary'];
 const reply = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
 });
@@ -68,13 +82,16 @@ export async function handleAuth(request, env) {
     const ctx = { env, request, body, db: createFirestore(env) };
     return reply(await fn(ctx));
   } catch (e) {
-    if (e instanceof AuthError) return reply({ error: { code: e.code, message: e.message } }, e.status);
+    if (e instanceof AuthError) return reply({ error: { code: e.code, message: e.message }, ...(e.extra || {}) }, e.status);
     console.error('auth', e);
     return reply({ error: { code: 'internal', message: 'Internal error' } }, 500);
   }
 }
 
 const ROUTES = {
+  '/auth/login': login,
+  '/auth/team-save': teamSave,
+  '/auth/team-delete': teamDelete,
   '/auth/company': company,
   '/auth/owner': ownerLogin,
   '/auth/staff': staffLogin,
@@ -100,6 +117,66 @@ async function company(ctx) {
   if (!b) throw new AuthError(404, 'not_found', 'Company code not found — check with your employer');
   return { business: publicBiz(b) };
 }
+
+// ── One sign-in for everyone ──
+async function login(ctx) {
+  const lid = str(ctx.body.id, 'Login ID').toLowerCase();
+  const password = str(ctx.body.password, 'password', false);
+  const onlyBiz = ctx.body.bizId != null ? id(ctx.body.bizId) : null;
+  const onlyAs = typeof ctx.body.as === 'string' ? ctx.body.as : null;
+  const key = 'login:' + lid;
+  await checkLimit(ctx, key);
+  const shops = (await ctx.db.list('businesses')).filter((b) => !onlyBiz || b.id === onlyBiz);
+  const found = (await Promise.all(shops.map((b) => matchesIn(ctx, b, lid, password)))).flat()
+    .filter((m) => !onlyAs || m.as === onlyAs);
+  if (!found.length) {
+    await fail(ctx, key);
+    throw wrong('Login ID or password incorrect');
+  }
+  await clearLimit(ctx, key);
+  const live = found.filter((m) => !m.b.data.archived);
+  if (!live.length) notArchived(found[0].b);
+  if (live.length > 1) {
+    throw new AuthError(409, 'choose', 'This login works in more than one place — choose one',
+      { choices: live.map((m) => ({ bizId: m.b.id, name: m.b.data.name || '', as: m.as })) });
+  }
+  return grantMatch(ctx, live[0]);
+}
+
+// Every way this Login ID + password signs in to shop b
+async function matchesIn(ctx, b, lid, password) {
+  const out = [];
+  const isOwner = low(b.data.ownerUser) === lid, isKiosk = low(b.data.companyCode) === lid;
+  if (isOwner || isKiosk) {
+    const sec = await privateSecrets(ctx, b.id);
+    if (isOwner && await secretMatches(password, sec.ownerPass, b.data.ownerPass)) out.push({ as: 'owner', b });
+    if (isKiosk && await secretMatches(password, sec.kioskPin, b.data.kioskPin)) out.push({ as: 'kiosk', b });
+  }
+  const [team, staff] = await Promise.all([
+    ctx.db.list(`businesses/${b.id}/team`, [['username', '==', lid]]),
+    ctx.db.list(`businesses/${b.id}/staff`),
+  ]);
+  for (const t of team) {
+    if (t.data.active === false) continue;
+    const sec = await ctx.db.get(`businesses/${b.id}/team_secrets/${t.id}`);
+    if (await secretMatches(password, sec && sec.data.pass)) out.push({ as: 'team', b, t });
+  }
+  for (const st of staff) {
+    if (low(st.data.username) === lid && st.data.active && await staffPinMatches(ctx, b.id, st, password)) out.push({ as: 'staff', b, s: st });
+  }
+  return out;
+}
+
+async function grantMatch(ctx, m) {
+  const business = publicBiz(m.b);
+  if (m.as === 'owner') return grant(ctx, { role: 'owner', biz: m.b.id }, { business, linked: await linkedShops(ctx, m.b.id) });
+  if (m.as === 'team') return grant(ctx, { role: 'team', biz: m.b.id, tid: m.t.id }, { business, team: teamOut(m.t) });
+  if (m.as === 'staff') return grant(ctx, { role: 'staff', biz: m.b.id, sid: m.s.id }, { business, staffId: m.s.id });
+  const sec = await privateSecrets(ctx, m.b.id);
+  return grant(ctx, { role: 'kiosk', biz: m.b.id },
+    { business, kioskPinLength: sec.kioskPinLength || String(m.b.data.kioskPin || '').length || 4 });
+}
+const teamOut = (t) => ({ id: t.id, name: t.data.name || '', username: t.data.username || '', role: t.data.role || '', perms: t.data.perms || [] });
 
 async function ownerLogin(ctx) {
   const username = str(ctx.body.username, 'username').toLowerCase();
@@ -243,7 +320,8 @@ async function saveOwnerPassword(ctx, b, password) {
     { set: `businesses/${b.id}`, data: {}, remove: ['ownerPass'] },
   ]);
   // A lock from wrong tries ends with the new password
-  await clearLimit(ctx, 'owner:' + String(b.data.ownerUser || '').toLowerCase());
+  await clearLimit(ctx, 'owner:' + low(b.data.ownerUser));
+  await clearLimit(ctx, 'login:' + low(b.data.ownerUser));
 }
 
 async function setKioskPin(ctx) {
@@ -258,7 +336,7 @@ async function setKioskPin(ctx) {
 }
 
 async function setStaffPin(ctx) {
-  const s = await sessionFrom(ctx, ['owner']);
+  const s = await sessionWith(ctx, 'staff');
   const sid = id(ctx.body.staffId);
   const pin = str(ctx.body.pin, 'pin', false);
   if (!/^\d{4}$/.test(pin)) throw new AuthError(400, 'bad_request', 'PIN must be 4 digits');
@@ -268,6 +346,65 @@ async function setStaffPin(ctx) {
     { set: `businesses/${s.biz}/staff/${sid}`, data: {}, remove: ['pin'] },
   ]);
   return { ok: true };
+}
+
+// ── Team logins (owner only) ──
+
+async function teamSave(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const b = ctx.body;
+  const tid = b.id != null && b.id !== '' ? id(b.id) : null;
+  const existing = tid ? await ctx.db.get(`businesses/${s.biz}/team/${tid}`) : null;
+  if (tid && !existing) throw new AuthError(404, 'not_found', 'Team login not found');
+  const name = str(b.name, 'Name').slice(0, 60);
+  const username = str(b.username, 'Login ID').toLowerCase();
+  if (!/^[a-z0-9._-]{2,40}$/.test(username)) throw new AuthError(400, 'bad_request', 'Login ID: 2–40 letters, numbers, . _ or -');
+  const password = b.password == null || b.password === '' ? null : str(b.password, 'password', false);
+  if (!existing && !password) throw new AuthError(400, 'bad_request', 'Set a password for the new login');
+  if (password && password.length < 6) throw new AuthError(400, 'bad_request', 'Password must be at least 6 characters');
+  if (!existing || existing.data.username !== username) await loginIdFree(ctx, username, s.biz);
+  const tidNew = tid || 'tm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const data = {
+    name, username,
+    role: typeof b.role === 'string' ? b.role.trim().slice(0, 30) : '',
+    perms: Array.isArray(b.perms) ? TEAM_PERMS.filter((p) => b.perms.includes(p)) : [],
+    active: b.active !== false,
+    updatedAt: new Date().toISOString(),
+  };
+  if (!existing) data.createdAt = data.updatedAt;
+  const writes = [{ set: `businesses/${s.biz}/team/${tidNew}`, data, merge: true }];
+  if (password) writes.push({ set: `businesses/${s.biz}/team_secrets/${tidNew}`, data: { pass: await hashSecret(password) } });
+  await ctx.db.commit(writes);
+  if (password) await clearLimit(ctx, 'login:' + username);
+  return { id: tidNew };
+}
+
+async function teamDelete(ctx) {
+  const s = await sessionFrom(ctx, ['owner']);
+  const tid = id(ctx.body.id);
+  await ctx.db.commit([{ delete: `businesses/${s.biz}/team/${tid}` }, { delete: `businesses/${s.biz}/team_secrets/${tid}` }]);
+  return { ok: true };
+}
+
+// A team Login ID can't be any shop's owner username, company code or team login, nor a staff username here
+async function loginIdFree(ctx, username, biz) {
+  const taken = new AuthError(409, 'taken', 'That login ID is already used — pick another');
+  for (const x of await ctx.db.list('businesses')) {
+    if (low(x.data.ownerUser) === username || low(x.data.companyCode) === username) throw taken;
+    if ((await ctx.db.list(`businesses/${x.id}/team`, [['username', '==', username]])).length) throw taken;
+  }
+  if ((await ctx.db.list(`businesses/${biz}/staff`)).some((st) => low(st.data.username) === username)) throw taken;
+}
+
+// The owner, or a team login that has this permission (read fresh, so a change applies at once)
+async function sessionWith(ctx, perm) {
+  const s = await sessionFrom(ctx, ['owner', 'team']);
+  if (s.role === 'team') {
+    const t = await ctx.db.get(`businesses/${s.biz}/team/${s.tid}`);
+    if (!t || t.data.active === false) throw new AuthError(401, 'unauthorized', 'Please sign in again');
+    if (!(t.data.perms || []).includes(perm)) throw new AuthError(403, 'forbidden', 'Your login is not allowed to do this — ask the owner');
+  }
+  return s;
 }
 
 // ── Linked shops ──
@@ -390,6 +527,7 @@ export async function migrateSecrets(db) {
 
 // ── Helpers ──
 
+const low = (x) => String(x || '').toLowerCase();
 function str(v, name, trim = true) {
   if (typeof v !== 'string' && typeof v !== 'number') throw new AuthError(400, 'bad_request', name + ' is required');
   const s = trim ? String(v).trim() : String(v);
@@ -482,7 +620,8 @@ async function clearLimit(ctx, key) {
 // ── What a login gives back: a Firebase custom token + an API session ──
 async function grant(ctx, claims, extra) {
   const uid = claims.role === 'superadmin' ? 'superadmin'
-    : claims.role === 'staff' ? `staff:${claims.biz}:${claims.sid}` : `${claims.role}:${claims.biz}`;
+    : claims.role === 'staff' ? `staff:${claims.biz}:${claims.sid}`
+    : claims.role === 'team' ? `team:${claims.biz}:${claims.tid}` : `${claims.role}:${claims.biz}`;
   return {
     role: claims.role,
     token: await customToken(ctx.env, uid, claims),

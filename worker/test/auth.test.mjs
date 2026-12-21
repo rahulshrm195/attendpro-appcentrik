@@ -297,3 +297,95 @@ test('super admin resets an owner password; the wrong-try lock ends with it', as
   assert.equal((await post('/auth/owner', { username: 'forgetful', password: 'lost-pw' })).status, 401);
   assert.equal((await post('/auth/owner', { username: 'forgetful', password: 'fresh-pw' })).status, 200);
 });
+
+test('one login: the Login ID + password says who it is (owner, team, staff, kiosk)', async () => {
+  await db.commit([
+    { set: 'businesses/U1', data: { name: 'Amar Furniture', companyCode: 'UAMAR', ownerUser: 'uamar' } },
+    { set: 'businesses/U1/private/secrets', data: { ownerPass: await hashSecret('owner-pw'), kioskPin: await hashSecret('2468'), kioskPinLength: 4 } },
+    { set: 'businesses/U1/staff/S1', data: { name: 'Ravi', username: 'uravi', active: true } },
+    { set: 'businesses/U1/staff_secrets/S1', data: { pin: await hashSecret('1111') } },
+    { set: 'businesses/U2', data: { name: 'SR Shoes', companyCode: 'USRS', ownerUser: 'usrs' } },
+    { set: 'businesses/U2/private/secrets', data: { ownerPass: await hashSecret('srs-pw') } },
+    { set: 'businesses/U2/staff/S2', data: { name: 'Ravi Two', username: 'uravi', active: true } },
+    { set: 'businesses/U2/staff_secrets/S2', data: { pin: await hashSecret('2222') } },
+  ]);
+  const ow = await post('/auth/login', { id: 'UAmar', password: 'owner-pw' });
+  assert.equal(ow.status, 200, JSON.stringify(ow.body));
+  assert.equal(ow.body.role, 'owner');
+  assert.equal(ow.body.business.id, 'U1');
+  assert.deepEqual(ow.body.linked, []);
+  // same username in two shops: the PIN tells them apart
+  const s1 = await post('/auth/login', { id: 'uravi', password: '1111' });
+  assert.equal(s1.body.role, 'staff'); assert.equal(s1.body.staffId, 'S1');
+  const s2 = await post('/auth/login', { id: 'uravi', password: '2222' });
+  assert.equal(s2.body.staffId, 'S2'); assert.equal(s2.body.business.name, 'SR Shoes');
+  const k = await post('/auth/login', { id: 'uamar', password: '2468' });
+  assert.equal(k.body.role, 'kiosk'); assert.equal(k.body.kioskPinLength, 4);
+  assert.equal(jwt(k.body.token)[1].claims.role, 'kiosk');
+  const bad = await post('/auth/login', { id: 'uamar', password: 'nope' });
+  assert.equal(bad.status, 401);
+  assert.match(bad.body.error.message, /Login ID or password incorrect/);
+  // same ID and same password in two shops → choose, then send again with bizId + as
+  await db.commit([{ set: 'businesses/U2/staff_secrets/S2', data: { pin: await hashSecret('1111') } }]);
+  const ch = await post('/auth/login', { id: 'uravi', password: '1111' });
+  assert.equal(ch.status, 409);
+  assert.equal(ch.body.error.code, 'choose');
+  assert.deepEqual(ch.body.choices.map((c) => c.bizId + ':' + c.as).sort(), ['U1:staff', 'U2:staff']);
+  const pick = await post('/auth/login', { id: 'uravi', password: '1111', bizId: 'U2', as: 'staff' });
+  assert.equal(pick.body.staffId, 'S2');
+  // wrong tries are counted per Login ID
+  for (let i = 0; i < 10; i++) await post('/auth/login', { id: 'usrs', password: 'x' + i });
+  assert.equal((await post('/auth/login', { id: 'usrs', password: 'srs-pw' })).status, 429);
+});
+
+test('team logins: owner adds HR / accountant with tick boxes; they sign in with the one login', async () => {
+  await db.commit([
+    { set: 'businesses/T1', data: { name: 'Team Shop', companyCode: 'TSHOP', ownerUser: 'towner' } },
+    { set: 'businesses/T1/private/secrets', data: { ownerPass: await hashSecret('towner-pw') } },
+    { set: 'businesses/T1/staff/W1', data: { name: 'Worker', username: 'tworker', active: true } },
+  ]);
+  const own = (await post('/auth/login', { id: 'towner', password: 'towner-pw' })).body.session;
+  // checks: owner only, password length, unknown perms dropped, login IDs unique
+  assert.equal((await post('/auth/team-save', { name: 'Priya', username: 'priya.hr', password: 'hrpass1' })).status, 401);
+  assert.equal((await post('/auth/team-save', { name: 'Priya', username: 'priya.hr', password: '123' }, own)).status, 400);
+  assert.equal((await post('/auth/team-save', { name: 'Priya', username: 'priya.hr' }, own)).status, 400);
+  assert.equal((await post('/auth/team-save', { name: 'X', username: 'towner', password: 'abcdef' }, own)).status, 409);
+  assert.equal((await post('/auth/team-save', { name: 'X', username: 'tworker', password: 'abcdef' }, own)).status, 409);
+  assert.equal((await post('/auth/team-save', { name: 'X', username: 'tshop', password: 'abcdef' }, own)).status, 409);
+  const hr = await post('/auth/team-save', { name: 'Priya', username: 'Priya.HR', role: 'HR', perms: ['punches', 'leave', 'staff', 'fly'], password: 'hrpass1' }, own);
+  assert.equal(hr.status, 200, JSON.stringify(hr.body));
+  const doc = (await db.get(`businesses/T1/team/${hr.body.id}`)).data;
+  assert.deepEqual(doc.perms, ['punches', 'leave', 'staff']);
+  assert.equal(doc.username, 'priya.hr');
+  assert.equal(doc.pass, undefined);
+  assert.match((await db.get(`businesses/T1/team_secrets/${hr.body.id}`)).data.pass, /^pbkdf2\$/);
+  assert.equal((await post('/auth/team-save', { name: 'Dup', username: 'priya.hr', password: 'abcdef' }, own)).status, 409);
+  // sign in with the one login
+  const t = await post('/auth/login', { id: 'priya.hr', password: 'hrpass1' });
+  assert.equal(t.status, 200);
+  assert.equal(t.body.role, 'team');
+  assert.deepEqual(t.body.team, { id: hr.body.id, name: 'Priya', username: 'priya.hr', role: 'HR', perms: ['punches', 'leave', 'staff'] });
+  assert.deepEqual(jwt(t.body.token)[1].claims, { role: 'team', biz: 'T1', tid: hr.body.id });
+  assert.equal(jwt(t.body.token)[1].uid, `team:T1:${hr.body.id}`);
+  // HR may set staff PINs (staff tick); team logins can't manage team, link shops or change the owner password
+  assert.equal((await post('/auth/set-staff-pin', { staffId: 'W1', pin: '5678' }, t.body.session)).status, 200);
+  assert.equal((await post('/auth/team-save', { name: 'Me', username: 'me2', password: 'abcdef' }, t.body.session)).status, 401);
+  assert.equal((await post('/auth/set-password', { password: 'hijack' }, t.body.session)).status, 401);
+  assert.equal((await post('/auth/link', { username: 'towner', password: 'towner-pw' }, t.body.session)).status, 401);
+  // owner takes the staff tick away → refused at once (read fresh, no new sign-in needed)
+  assert.equal((await post('/auth/team-save', { id: hr.body.id, name: 'Priya', username: 'priya.hr', role: 'HR', perms: ['leave'] }, own)).status, 200);
+  assert.equal((await post('/auth/set-staff-pin', { staffId: 'W1', pin: '1234' }, t.body.session)).status, 403);
+  // edit without a password keeps it; a new password replaces it
+  assert.equal((await post('/auth/login', { id: 'priya.hr', password: 'hrpass1' })).status, 200);
+  assert.equal((await post('/auth/team-save', { id: hr.body.id, name: 'Priya', username: 'priya.hr', perms: ['leave'], password: 'newpass9' }, own)).status, 200);
+  assert.equal((await post('/auth/login', { id: 'priya.hr', password: 'hrpass1' })).status, 401);
+  assert.equal((await post('/auth/login', { id: 'priya.hr', password: 'newpass9' })).status, 200);
+  // turned off → can't sign in, and the old session stops working
+  assert.equal((await post('/auth/team-save', { id: hr.body.id, name: 'Priya', username: 'priya.hr', perms: ['staff'], active: false }, own)).status, 200);
+  assert.equal((await post('/auth/login', { id: 'priya.hr', password: 'newpass9' })).status, 401);
+  assert.equal((await post('/auth/set-staff-pin', { staffId: 'W1', pin: '1234' }, t.body.session)).status, 401);
+  // deleted → gone
+  assert.equal((await post('/auth/team-delete', { id: hr.body.id }, own)).status, 200);
+  assert.equal(await db.get(`businesses/T1/team/${hr.body.id}`), null);
+  assert.equal(await db.get(`businesses/T1/team_secrets/${hr.body.id}`), null);
+});

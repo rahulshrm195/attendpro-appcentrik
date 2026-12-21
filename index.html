@@ -60,7 +60,7 @@ async function claimsOf(u){
   if(!u)return null;
   try{
     const c=(await u.getIdTokenResult()).claims;
-    const keep={role:c.role,biz:c.biz||null,sid:c.sid||null,uid:u.uid};
+    const keep={role:c.role,biz:c.biz||null,sid:c.sid||null,tid:c.tid||null,uid:u.uid};
     localStorage.setItem('ap_auth_claims',JSON.stringify(keep));
     return keep;
   }catch(e){ // offline with an expired token: use the last known claims for this user
@@ -85,7 +85,7 @@ async function authPost(path,body,useSession){
   try{r=await fetch(AUTH_API+'/auth/'+path,{method:'POST',headers,body:JSON.stringify(body)});}
   catch(e){const err=new Error('No internet connection — please try again');err.offline=true;throw err;}
   const d=await r.json().catch(function(){return {};});
-  if(!r.ok){const err=new Error((d.error&&d.error.message)||'Sign-in failed');err.status=r.status;throw err;}
+  if(!r.ok){const err=new Error((d.error&&d.error.message)||'Sign-in failed');err.status=r.status;err.data=d;throw err;}
   return d;
 }
 // Log in through the API, then sign this device in to Firebase
@@ -101,7 +101,7 @@ async function apiLogin(path,body,useSession){
   return d;
 }
 async function appSignOut(){
-  localStorage.removeItem('ap_api_session');localStorage.removeItem('ap_auth_claims');localStorage.removeItem('ap_linked');
+  localStorage.removeItem('ap_api_session');localStorage.removeItem('ap_auth_claims');localStorage.removeItem('ap_linked');localStorage.removeItem('ap_team');TEAM=null;applyPerms();
   authClaims=null;authUser=null;
   try{await signOut(auth);}catch(e){}
 }
@@ -134,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.36.0';
+const APP_VERSION = 'v1.37.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -368,7 +368,6 @@ let biz           = null;
 let staffArr      = [];
 let settings      = {punchInTime:'10:00'};
 let currentStaff  = null;
-let pinBuf='', pinTempStaff=null;
 let punchAction='in', capturedSelfie=null, qrScanner=null;
 let clockTick=null, reportMonthOff=0, myMonthOff=0;
 let editingSalaryStaffId=null;
@@ -405,8 +404,8 @@ async function boot(){
     var kData0=null;try{kData0=JSON.parse(kSess);}catch(e){}
     if(!kData0||!signedInAs('kiosk',kData0.bizId)||!localStorage.getItem('ap_api_session')){
       ['ap_kiosk_session','ap_kiosk_biz_cache','ap_kiosk_staff_cache','ap_kiosk_settings_cache'].forEach(function(k){localStorage.removeItem(k);});
-      showScreen('screen-kiosk-login');
-      toast('Security update: enter the company code and kiosk PIN once more');
+      showScreen('screen-landing');
+      toast('Kiosk: sign in with the company code and kiosk PIN');
       return;
     }
     registerDevice();
@@ -455,18 +454,17 @@ async function boot(){
     // Security update: data loads only when this device is signed in to this shop.
     // Signed out (or an old-style login from before the update) → login screen, from the saved name.
     let reSignIn=false;
-    if(localStorage.getItem('ap_owner_session')==='1'&&!signedInAs('owner',BIZ_ID)){localStorage.removeItem('ap_owner_session');reSignIn=true;}
+    if(localStorage.getItem('ap_owner_session')==='1'&&!signedInAs('owner',BIZ_ID)&&!signedInAs('team',BIZ_ID)){localStorage.removeItem('ap_owner_session');reSignIn=true;}
     const sess0=session();
     if(sess0&&sess0.staffId&&!signedInAs('staff',BIZ_ID,sess0.staffId)){saveSession(null);reSignIn=true;}
-    if(!signedInAs('owner',BIZ_ID)&&!signedInAs('staff',BIZ_ID)){
-      biz=(ls.get('ap_cache_biz',null)===BIZ_ID&&ls.get('ap_biz_cache',null))||ls.get('ap_biz_cache',null)||{};
-      staffArr=ls.get('ap_staff_cache',[]);
-      settings=ls.get('ap_settings_cache',{punchInTime:'10:00'});
-      document.getElementById('login-biz-name').textContent=biz.name||'AttendPro';
-      showScreen('screen-login');
-      if(reSignIn)toast('Security update: please sign in once more');
+    if(!signedInAs('owner',BIZ_ID)&&!signedInAs('team',BIZ_ID)&&!signedInAs('staff',BIZ_ID)){
+      showScreen('screen-landing');
+      if(reSignIn)toast('Please sign in once more');
       return;
     }
+    // A team login (HR, accountant…): what it may do, from this phone's copy, checked again below
+    if(signedInAs('team',BIZ_ID)){setTeam(ls.get('ap_team',null)||{id:authClaims.tid,name:'',role:'Team',perms:[]});checkTeamLogin();}
+    else setTeam(null);
     registerDevice();
     // Business, settings and staff are fetched together. If this device already
     // has them saved for this business, the app opens from that copy at once and
@@ -506,7 +504,6 @@ async function boot(){
     // Restore owner session if they were logged in before reload
     if(localStorage.getItem('ap_owner_session')==='1'){
       showScreen('screen-owner');
-      document.getElementById('owner-login-wrap').style.display='none';
       document.getElementById('owner-panel-wrap').style.display='block';
       document.getElementById('owner-biz-title').textContent=biz.name;
       loadOwnerSettings();renderOwnerToday();populateDropdowns();renderQRCode();ownerPushRefresh();
@@ -533,8 +530,7 @@ async function boot(){
       const s = staffArr.find(x=>x.id===sess.staffId&&x.active);
       if(s){ currentStaff=s; openStaffDashboard(); return; }
     }
-    document.getElementById('login-biz-name').textContent=biz.name;
-    showScreen('screen-login');
+    showScreen('screen-landing');
     return;
   }
 
@@ -554,7 +550,6 @@ async function loadSignedInBiz(bizId){
 // After the app opened from the saved copy: show the fresh business, settings and staff.
 function bootRefreshed(){
   const t=document.getElementById('owner-biz-title');if(t&&biz)t.textContent=biz.name;
-  const lb=document.getElementById('login-biz-name');if(lb&&biz)lb.textContent=biz.name;
   if(localStorage.getItem('ap_owner_session')==='1'){
     try{populateDropdowns();}catch(e){}
     deskPing();
@@ -595,7 +590,6 @@ window.completeSetup = async function(){
     const d = await apiLogin('register',{name,location:loc,punchInTime:pt||'10:00',username:ou,password:op,companyCode:cc});
     await loadSignedInBiz(d.business.id);
     setLoading(false);
-    document.getElementById('login-biz-name').textContent=biz.name;
     toast('✓ Business created!');
     showScreen('screen-owner');
     openOwnerPanel();
@@ -606,52 +600,47 @@ window.completeSetup = async function(){
 };
 
 // ─────────────────────────────────────────────
-//  STAFF LOGIN
+//  SIGN IN — one form for everyone (v1.37.0)
+//  The API (/auth/login) works out who the Login ID + password is: owner, team login
+//  (HR, accountant, manager…), staff (username + PIN) or the shop kiosk (company code
+//  + kiosk PIN). Same login in two places → it answers "choose" and the form shows buttons.
 // ─────────────────────────────────────────────
-window.submitUsername = function(){
-  const u = v('login-username').toLowerCase();
-  if(!u) return toast('Enter username',true);
-  // The PIN (and whether the username exists) is checked by the API, not on the phone
-  const s = staffArr.find(x=>x.username?.toLowerCase()===u);
-  pinTempStaff={username:u,name:s?s.name:u};
-  document.getElementById('pin-hi').textContent='Hi '+pinTempStaff.name+'!';
-  pinBuf=''; updateDots();
-  document.getElementById('login-step-user').style.display='none';
-  document.getElementById('login-step-pin').style.display='block';
-};
-window.backToUser=function(){
-  pinBuf='';pinTempStaff=null;updateDots();
-  document.getElementById('login-username').value='';
-  document.getElementById('login-step-pin').style.display='none';
-  document.getElementById('login-step-user').style.display='block';
-};
-window.pinKey=function(k){if(pinBuf.length>=4)return;pinBuf+=k;updateDots();if(pinBuf.length===4)setTimeout(checkPin,120);};
-window.pinDel=function(){pinBuf=pinBuf.slice(0,-1);updateDots();};
-function updateDots(){for(let i=0;i<4;i++)document.getElementById('pd'+i).classList.toggle('on',i<pinBuf.length);}
-async function checkPin(){
-  const tryPin=pinBuf,who=pinTempStaff;
-  let d=null,err=null;
-  setLoading(true,'Checking…');
-  try{
-    d=await apiLogin('staff',{bizId:BIZ_ID,username:who.username,pin:tryPin});
-    await loadSignedInBiz(BIZ_ID);
-  }catch(e){err=e;}
-  setLoading(false);
-  const me=d&&staffArr.find(x=>x.id===d.staffId);
-  if(!err&&!me)err=new Error('Username not found');
-  if(!err){
-    currentStaff=me;
-    saveSession({staffId:currentStaff.id});
-    document.getElementById('login-username').value='';
-    document.getElementById('login-step-pin').style.display='none';
-    document.getElementById('login-step-user').style.display='block';
-    pinBuf='';pinTempStaff=null;
-    openStaffDashboard();
-  } else {
-    document.getElementById('pin-grid').classList.add('pin-shake');
-    setTimeout(()=>document.getElementById('pin-grid').classList.remove('pin-shake'),400);
-    pinBuf='';updateDots();toast(err.message||'Wrong PIN',true);
+window.signIn=async function(bizId,as){
+  const id=v('signin-id'),pw=document.getElementById('signin-pass').value;
+  if(!id||!pw)return toast('Enter your login ID and password',true);
+  setLoading(true,'Signing in…');
+  let d;
+  try{d=await apiLogin('login',bizId?{id,password:pw,bizId,as}:{id,password:pw});}
+  catch(e){
+    setLoading(false);
+    if(e.data&&e.data.choices)return showSignInChoices(e.data.choices);
+    return toast(e.message||'Login ID or password incorrect',true);
   }
+  document.getElementById('signin-pass').value='';
+  document.getElementById('signin-choose').innerHTML='';
+  try{await openSignedIn(d);}
+  catch(e){setLoading(false);toast('Error: '+e.message,true);}
+};
+function showSignInChoices(list){
+  const what={owner:'Owner',team:'Team login',staff:'Staff',kiosk:'Shop kiosk'};
+  document.getElementById('signin-choose').innerHTML='<div style="font-size:13px;font-weight:700;margin:14px 0 8px;">This login works in more than one place — which one?</div>'+
+    list.map(c=>`<button class="btn btn-secondary" style="margin-bottom:8px;" onclick="signIn('${ksEsc(c.bizId)}','${ksEsc(c.as)}')">${ksEsc(c.name)} · ${what[c.as]||c.as}</button>`).join('');
+}
+// After a sign-in: the screen for whoever it is
+async function openSignedIn(d){
+  if(d.role==='kiosk')return kioskSignedIn(d);
+  await loadSignedInBiz(d.business.id);
+  setLoading(false);
+  if(d.role==='staff'){
+    const me=staffArr.find(x=>x.id===d.staffId);
+    if(!me)throw new Error('Staff member not found');
+    currentStaff=me;saveSession({staffId:me.id});
+    openStaffDashboard();
+    return;
+  }
+  setTeam(d.role==='team'?d.team:null);
+  showScreen('screen-owner');
+  openOwnerPanel();
 }
 
 // ─────────────────────────────────────────────
@@ -716,10 +705,8 @@ async function renderStaffStatus(){
 
 window.staffLogout=function(){
   stopQR();stopCamera();
-  saveSession(null);currentStaff=null;pinBuf='';appSignOut();
-  document.getElementById('login-username').value='';
-  document.getElementById('login-biz-name').textContent=biz.name;
-  showScreen('screen-login');
+  saveSession(null);currentStaff=null;appSignOut();
+  showScreen('screen-landing');
 };
 
 // ─────────────────────────────────────────────
@@ -1008,7 +995,7 @@ function attRowHtml(o){
   '</div>';
 }
 function attEditBtn(staffId,date){
-  return '<button class="att-edit" title="Edit" onclick="openEditPunch(\''+ksEsc(staffId)+'\',\''+ksEsc(date)+'\')">✏️</button>';
+  return '<button class="att-edit" data-perm="punches" title="Edit" onclick="openEditPunch(\''+ksEsc(staffId)+'\',\''+ksEsc(date)+'\')">✏️</button>';
 }
 // One line per session (S1 10:15 AM → 12:56 PM · 2h 41m), then the day total.
 // extra: text appended to the last line (e.g. distance from store).
@@ -1070,39 +1057,12 @@ async function renderMyHistory(){
 window.changeMyMonth=function(d){if(myMonthOff+d>0)return;myMonthOff+=d;renderMyHistory();};
 
 // ─────────────────────────────────────────────
-//  OWNER LOGIN
+//  OWNER PANEL (the owner, or a team login with what it is allowed — see TEAM LOGINS)
 // ─────────────────────────────────────────────
-window.goOwnerLogin=function(){
-  document.getElementById('owner-login-wrap').style.display='block';
-  document.getElementById('owner-panel-wrap').style.display='none';
-  showScreen('screen-owner');
-};
-window.backToStaffLogin=function(){
-  document.getElementById('login-biz-name').textContent=biz?.name||'AttendPro';
-  showScreen('screen-login');
-};
 let _inboxListener=null; // real-time listener handle
 
-window.ownerLogin=async function(){
-  const u=v('owner-user-inp').toLowerCase(),pw=v('owner-pass-inp');
-  if(!u||!pw)return toast('Enter username and password',true);
-  setLoading(true,'Signing in…');
-  try{
-    // Any shop's owner login works here (the phone may be connected to another shop)
-    const d=await apiLogin('owner',{username:u,password:pw});
-    await loadSignedInBiz(d.business.id);
-  }catch(e){
-    setLoading(false);
-    document.getElementById('owner-pass-inp').value='';
-    return toast(e.message||'Wrong credentials',true);
-  }
-  setLoading(false);
-  document.getElementById('owner-pass-inp').value='';
-  openOwnerPanel();
-};
 function openOwnerPanel(){
   {
-    document.getElementById('owner-login-wrap').style.display='none';
     document.getElementById('owner-panel-wrap').style.display='block';
     document.getElementById('owner-biz-title').textContent=biz.name;
     loadOwnerSettings();renderOwnerToday();populateDropdowns();renderQRCode();ownerPushRefresh();
@@ -1220,9 +1180,134 @@ window.unlinkBiz=async function(bizId){
 };
 
 // ─────────────────────────────────────────────
+//  TEAM LOGINS (HR, accountant, manager…), made by the owner in Settings → Team Logins
+//  They sign in on the same form (/auth/login) and get the owner panel with only what
+//  is ticked. TEAM = {id,name,username,role,perms} for a team login, null for the owner.
+//  Viewing attendance and reports is always allowed. Screens: data-perm="<key>" parts are
+//  hidden by CSS (body.team:not(.p-<key>)); actions are refused in guardTeamActions().
+//  The API checks again (set-staff-pin) and the database rules (security step 4) must too:
+//  until then the limits are kept by the app.
+// ─────────────────────────────────────────────
+const TEAM_PERM_LIST=[
+  ['punches','Fix punches & leave days','Edit or add punches, manual attendance, holidays, mark leave'],
+  ['leave','Leave requests','Approve or reject staff leave requests'],
+  ['staff','Staff','Add staff, rename, email, joining date, PIN, switch on/off'],
+  ['payroll','Payroll','Salary sheet, incentives, mark salary paid, salary slips'],
+  ['advances','Advances','Give or delete advances, approve advance requests'],
+  ['bank','Bank details','See and edit staff bank accounts'],
+  ['salary','Salary settings','Each person\'s salary, hours and overtime rules — changes pay'],
+];
+// Starting ticks for each job (the owner can change them per person)
+const TEAM_PRESETS={HR:['punches','leave','staff'],Accountant:['payroll','advances','bank'],Manager:['punches','leave','staff','advances']};
+const NOT_ALLOWED='Your login is not allowed to do this — ask the owner';
+let TEAM=null;
+function can(perm){
+  if(!TEAM)return true;
+  const P=TEAM.perms||[];
+  if(perm==='money')return P.includes('payroll')||P.includes('advances'); // Payroll tab, advance balances
+  if(perm==='pay')return P.includes('payroll')||P.includes('salary');      // salary amounts
+  if(perm==='inbox')return P.includes('leave')||P.includes('advances');
+  return P.includes(perm); // 'owner' is never in a team login's list
+}
+const PERM_KEYS=['owner','punches','leave','staff','payroll','advances','bank','salary','money','pay','inbox'];
+(function(){const st=document.createElement('style');st.textContent=PERM_KEYS.map(k=>'body.team:not(.p-'+k+') [data-perm="'+k+'"]').join(',')+'{display:none!important}';document.head.appendChild(st);})();
+const OWNER_TAB_PERM={fix:'punches',payroll:'money',inbox:'inbox',settings:'punches'};
+function setTeam(t){TEAM=t||null;if(TEAM)ls.set('ap_team',TEAM);else localStorage.removeItem('ap_team');applyPerms();}
+function applyPerms(){
+  const b=document.body;
+  b.classList.toggle('team',!!TEAM);
+  PERM_KEYS.forEach(k=>b.classList.toggle('p-'+k,!!TEAM&&can(k)));
+  const who=document.getElementById('owner-panel-who');
+  if(who)who.textContent=TEAM?(TEAM.role||'Team')+' · '+TEAM.name:'Owner Panel';
+  const act=document.querySelector('#owner-panel-wrap .page.active');
+  if(act&&OWNER_TAB_PERM[act.id.replace('owner-','')]&&!can(OWNER_TAB_PERM[act.id.replace('owner-','')]))showOwnerTab('today');
+  if(typeof DK!=='undefined'&&DK&&DK.on){if(!dkAllowed(DK.v))DK.v='today';deskShell();deskRender();}
+}
+// A team login's ticks are read again at start-up: switched off or deleted → signed out
+async function checkTeamLogin(){
+  try{
+    const t=await fbGet(`businesses/${BIZ_ID}/team/${authClaims.tid}`);
+    if(!t||t.active===false){toast('Your login was switched off by the owner',true);ownerLogout();return;}
+    const fresh={id:authClaims.tid,name:t.name||'',username:t.username||'',role:t.role||'',perms:t.perms||[]};
+    if(JSON.stringify(fresh)!==JSON.stringify(TEAM))setTeam(fresh);
+  }catch(e){} // offline: this phone's copy stays
+}
+// ── Settings → Team Logins (owner) ──
+let teamCache=[],teamEditing=null;
+window.renderTeam=renderTeam;
+async function renderTeam(){
+  const el=document.getElementById('team-list');if(!el||TEAM)return;
+  try{teamCache=await fbList(`businesses/${BIZ_ID}/team`);}catch(e){el.innerHTML='<p style="font-size:12px;color:var(--red);">Could not load: '+ksEsc(e.message)+'</p>';return;}
+  const lbl=Object.fromEntries(TEAM_PERM_LIST.map(([k,l])=>[k,l]));
+  el.innerHTML=teamCache.length?teamCache.map(t=>`<div class="card-sm" style="margin-bottom:8px;${t.active===false?'opacity:.6;':''}">
+      <div style="display:flex;align-items:center;gap:10px;"><div style="flex:1;min-width:0;"><div style="font-weight:700;">${ksEsc(t.name)} <span style="font-size:11px;color:var(--muted);font-weight:400;">${ksEsc(t.role||'')}</span></div>
+      <div style="font-size:12px;color:var(--muted);">Login ID: <b style="color:var(--text);">${ksEsc(t.username)}</b>${t.active===false?' · <span style="color:var(--red);">switched off</span>':''}</div></div>
+      <button class="btn btn-ghost btn-sm" style="width:auto;" onclick="teamEdit('${ksEsc(t.id)}')">Edit</button></div>
+      <div style="font-size:11px;color:var(--muted);margin-top:6px;">Can: view attendance${(t.perms||[]).map(k=>' · '+ksEsc(lbl[k]||k)).join('')}</div></div>`).join('')
+    :'<p style="font-size:12px;color:var(--muted);margin-bottom:10px;">No team logins yet.</p>';
+}
+function teamTicks(perms){
+  document.getElementById('tm-perms').innerHTML=TEAM_PERM_LIST.map(([k,l,d])=>`<label style="display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-bottom:1px solid var(--border);cursor:pointer;">
+    <input type="checkbox" class="tm-perm" value="${k}" ${perms.includes(k)?'checked':''} style="margin-top:3px;"><span><b style="font-size:13px;">${l}</b><br><span style="font-size:11px;color:var(--muted);">${d}</span></span></label>`).join('');
+}
+window.teamEdit=function(id){
+  const t=id?teamCache.find(x=>x.id===id):null;
+  teamEditing=t||null;
+  document.getElementById('team-form-title').textContent=t?'Edit '+t.name:'New Team Login';
+  document.getElementById('tm-name').value=t?t.name:'';
+  document.getElementById('tm-user').value=t?t.username:'';
+  document.getElementById('tm-pass').value='';
+  document.getElementById('tm-pass-lbl').textContent=t?'New password (empty = keep)':'Password (min 6)';
+  document.getElementById('tm-role').value=t?t.role||'':'';
+  document.getElementById('tm-active').checked=!t||t.active!==false;
+  document.getElementById('tm-active-row').style.display=t?'flex':'none';
+  document.getElementById('tm-del').style.display=t?'':'none';
+  teamTicks(t?t.perms||[]:[]);
+  const f=document.getElementById('team-form');f.style.display='block';f.scrollIntoView({behavior:'smooth',block:'start'});
+};
+window.teamPreset=function(job){document.getElementById('tm-role').value=job;teamTicks(TEAM_PRESETS[job]||[]);};
+window.teamCancel=function(){document.getElementById('team-form').style.display='none';teamEditing=null;};
+window.teamSaveForm=async function(){
+  const name=v('tm-name'),username=v('tm-user').toLowerCase(),password=document.getElementById('tm-pass').value.trim();
+  if(!name)return toast('Enter a name',true);
+  if(!username)return toast('Enter a login ID',true);
+  if(!teamEditing&&password.length<6)return toast('Password: at least 6 characters',true);
+  const perms=[...document.querySelectorAll('.tm-perm:checked')].map(x=>x.value);
+  setLoading(true,'Saving…');
+  try{
+    await authPost('team-save',{id:teamEditing?teamEditing.id:undefined,name,username,password:password||undefined,role:v('tm-role'),perms,active:document.getElementById('tm-active').checked},true);
+    setLoading(false);
+    toast(teamEditing?'✓ Saved':'✓ Login made — they sign in with '+username+' and the password you set');
+    teamCancel();renderTeam();
+  }catch(e){setLoading(false);toast(e.message||'Could not save',true);}
+};
+window.teamDeleteForm=async function(){
+  if(!teamEditing||!confirm('Delete the login of '+teamEditing.name+'?\n\nThey can no longer sign in.'))return;
+  try{await authPost('team-delete',{id:teamEditing.id},true);toast('✓ Deleted');teamCancel();renderTeam();}
+  catch(e){toast(e.message||'Could not delete',true);}
+};
+// Actions a team login may only use with the matching tick (owner: everything)
+function guardTeamActions(){
+  const G={
+    punches:'openEditPunch openAddEntry editPickSession deleteSession editAddNewSession saveEditPunch applyDoubleTapFix fixMarkOk fixRemoveSession markDay addHoliday addHolidayList deleteHoliday manualEntry deskPunchFor deskQuickPunch',
+    staff:'addStaff deskAddStaff editStaffName editJoiningDate editStaffEmail toggleStaff editPin',
+    bank:'editStaffBank',
+    salary:'openSalarySettings saveSalarySettings ssEditPeriod ssAddEarlier ssDeletePeriod',
+    payroll:'markAsPaid applyPayInputs saveIncentiveBulk emailSalarySlip printSalarySlip printPayStatement deskEdit deskUndo deskSaveAll deskApply deskPay deskUnpay deskFinalize deskFinalizePicked deskUnfinalize deskPayPicked deskSlip deskEmailSlip deskStatement',
+    advances:'giveAdvance openQuickAdvance giveQuickAdvance deleteAdvance setOpeningBalance deskAdvPreset',
+    owner:'deleteStaff saveBizSettings saveStoreLocation detectStoreLocation savePayRules saveKioskPin changeOwnerPass linkBiz unlinkBiz switchBiz openBizSwitcher createBotLogin toggleBotKey deleteBotKey enableOwnerPush disableOwnerPush testOwnerPush saveOwnerPushPrefs shrinkStoredSelfies teamSaveForm teamDeleteForm teamEdit',
+  };
+  Object.entries(G).forEach(([perm,names])=>names.split(' ').forEach(n=>{
+    const f=window[n];if(typeof f!=='function')return;
+    window[n]=function(){if(!can(perm)){toast(NOT_ALLOWED,true);return;}return f.apply(this,arguments);};
+  }));
+}
+
+// ─────────────────────────────────────────────
 //  OWNER TABS
 // ─────────────────────────────────────────────
 window.showOwnerTab=function(tab,btn){
+  if(OWNER_TAB_PERM[tab]&&!can(OWNER_TAB_PERM[tab])){tab='today';btn=document.querySelector('#owner-tabs .tab');}
   document.querySelectorAll('#owner-panel-wrap .page').forEach(pg=>pg.classList.remove('active'));
   document.getElementById('owner-'+tab).classList.add('active');
   document.querySelectorAll('#owner-tabs .tab').forEach(b=>b.classList.remove('active'));
@@ -1381,7 +1466,7 @@ window.renderFixList=async function(){
           '<div style="font-size:12px;color:var(--muted);">'+date+'</div></div>'+
         sessHtml+flagHtml+dupHint+
         '<div style="display:flex;gap:8px;margin-top:10px;">'+
-        '<button class="btn btn-ghost btn-sm" style="flex:1;border-color:var(--accent);color:var(--accent);" onclick="openEditPunch(\''+sid+'\',\''+date+'\')">✏️ Edit times</button>'+
+        '<button class="btn btn-ghost btn-sm" data-perm="punches" style="flex:1;border-color:var(--accent);color:var(--accent);" onclick="openEditPunch(\''+sid+'\',\''+date+'\')">✏️ Edit times</button>'+
         (b.flags.some(function(f){return f.sev==='review';})&&!b.flags.some(function(f){return f.sev!=='review';})?
           '<button class="btn btn-ghost btn-sm" style="flex:1;border-color:var(--green);color:var(--green);" onclick="fixMarkOk(\''+sid+'\',\''+date+'\')">✓ Looks right</button>':'')+
         '</div>'+
@@ -1897,7 +1982,7 @@ function reqCardHtml(r,isOwner){
   const isLeave=r.type==='leave';
   const statusHtml=r.status==='pending'?`<span class="status-pending">Pending</span>`:r.status==='approved'?`<span class="status-approved">✓ Approved</span>`:`<span class="status-rejected">✗ Rejected</span>`;
   const meta=isLeave?`${r.leaveType==='full'?'Full Day':r.leaveType==='half'?'Half Day':'Custom Hours'} · ${r.from}${r.to&&r.to!==r.from?' → '+r.to:''}`:`₹${r.amount?.toLocaleString('en-IN')}`;
-  const actionsHtml=isOwner&&r.status==='pending'?`<div class="req-card-actions"><button class="btn btn-green btn-xs" onclick="approveReq('${r.id}')">✓ Approve</button><button class="btn btn-red btn-xs" onclick="rejectReq('${r.id}')">✗ Reject</button></div>`:'';
+  const actionsHtml=isOwner&&r.status==='pending'?`<div class="req-card-actions" data-perm="${r.type==='advance'?'advances':'leave'}"><button class="btn btn-green btn-xs" onclick="approveReq('${r.id}')">✓ Approve</button><button class="btn btn-red btn-xs" onclick="rejectReq('${r.id}')">✗ Reject</button></div>`:'';
   const noteHtml=r.ownerNote?`<div style="font-size:11px;color:var(--muted);margin-top:4px">Note: ${ksEsc(r.ownerNote)}</div>`:'';
   const reqDate=r.ts?new Date(r.ts).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}):'';
   const decided=r.status!=='pending'&&r.actionDate?` · ${r.status==='approved'?'Approved':'Rejected'} ${ksEsc(r.actionDate)}`:'';
@@ -1913,6 +1998,7 @@ window.approveReq=async function(id){
   try{
     const all=await fbList(p.requests(),where('ts','>',0));
     const r=all.find(x=>x.id===id);if(!r){setLoading(false);return;}
+    if(!can(r.type==='advance'?'advances':'leave')){setLoading(false);return toast(NOT_ALLOWED,true);}
     await updateDoc(doc(db,p.reqDoc(id)),{status:'approved',actionDate:new Date().toLocaleDateString('en-IN'),actionTs:Date.now()});
     if(r.type==='advance'){
       const reqTs=r.ts||Date.now();
@@ -1939,6 +2025,8 @@ window.approveReq=async function(id){
 };
 
 window.rejectReq=async function(id){
+  const r0=await fbGet(p.reqDoc(id)).catch(()=>null);
+  if(r0&&!can(r0.type==='advance'?'advances':'leave'))return toast(NOT_ALLOWED,true);
   const note=prompt('Reason for rejection (optional):');
   setLoading(true,'Rejecting…');
   try{
@@ -3051,20 +3139,20 @@ function renderStaffList(){
             <div style="font-weight:700;font-size:15px;">${s.name}</div>
             <div style="font-size:12px;color:var(--muted);">@${s.username} · Joined: ${s.joiningDate||'—'}</div>
             <div style="font-size:12px;color:var(--muted);">${s.email?'✉️ '+ksEsc(s.email):'No email'}</div>
-            <div style="font-size:12px;color:var(--muted);" class="staff-bank-line" data-sid="${ksEsc(s.id)}"></div>
+            <div style="font-size:12px;color:var(--muted);" class="staff-bank-line" data-perm="bank" data-sid="${ksEsc(s.id)}"></div>
           </div>
         </div>
         <span class="${s.active?'status-approved':'status-rejected'}">${s.active?'Active':'Inactive'}</span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-ghost btn-xs" onclick="openSalarySettings('${s.id}')">₹ Salary</button>
-        <button class="btn btn-ghost btn-xs" onclick="editPin('${s.id}')">Change PIN</button>
-        <button class="btn btn-ghost btn-xs" onclick="editStaffName('${s.id}')">✏️ Rename</button>
-        <button class="btn btn-ghost btn-xs" onclick="editJoiningDate('${s.id}')">📅 Joining</button>
-        <button class="btn btn-ghost btn-xs" onclick="editStaffEmail('${s.id}')">✉️ Email</button>
-        <button class="btn btn-ghost btn-xs" onclick="editStaffBank('${s.id}')">🏦 Bank</button>
-        <button class="btn btn-ghost btn-xs" onclick="toggleStaff('${s.id}')">${s.active?'Disable':'Enable'}</button>
-        <button class="btn btn-ghost btn-xs" style="color:var(--red);" onclick="deleteStaff('${s.id}','${s.name}')">🗑️</button>
+        <button class="btn btn-ghost btn-xs" data-perm="salary" onclick="openSalarySettings('${s.id}')">₹ Salary</button>
+        <button class="btn btn-ghost btn-xs" data-perm="staff" onclick="editPin('${s.id}')">Change PIN</button>
+        <button class="btn btn-ghost btn-xs" data-perm="staff" onclick="editStaffName('${s.id}')">✏️ Rename</button>
+        <button class="btn btn-ghost btn-xs" data-perm="staff" onclick="editJoiningDate('${s.id}')">📅 Joining</button>
+        <button class="btn btn-ghost btn-xs" data-perm="staff" onclick="editStaffEmail('${s.id}')">✉️ Email</button>
+        <button class="btn btn-ghost btn-xs" data-perm="bank" onclick="editStaffBank('${s.id}')">🏦 Bank</button>
+        <button class="btn btn-ghost btn-xs" data-perm="staff" onclick="toggleStaff('${s.id}')">${s.active?'Disable':'Enable'}</button>
+        <button class="btn btn-ghost btn-xs" data-perm="owner" style="color:var(--red);" onclick="deleteStaff('${s.id}','${s.name}')">🗑️</button>
       </div>
     </div>`;
   const active=staffArr.filter(s=>s.active),inactive=staffArr.filter(s=>!s.active);
@@ -3075,7 +3163,7 @@ function renderStaffList(){
     document.getElementById('staff-inactive-count').textContent=inactive.length;
     document.getElementById('staff-inactive-display').innerHTML=inactive.map(card).join('');
   }
-  loadBanks().then(B=>document.querySelectorAll('.staff-bank-line').forEach(e=>{e.innerHTML=bankLine(B[e.dataset.sid])||'No bank details';})).catch(()=>{});
+  if(can('bank'))loadBanks().then(B=>document.querySelectorAll('.staff-bank-line').forEach(e=>{e.innerHTML=bankLine(B[e.dataset.sid])||'No bank details';})).catch(()=>{});
 }
 
 window.editStaffName=async function(id){
@@ -3117,6 +3205,7 @@ window.editStaffEmail=async function(id){
 // ── Staff bank details (owner only, kept in memory, not in this device's storage) ──
 let bankCache=null;
 async function loadBanks(){
+  if(!can('bank'))return {};
   if(!bankCache){const L=await fbList(p.staffBanks());bankCache={};L.forEach(b=>{bankCache[b.id]=b;});}
   return bankCache;
 }
@@ -3809,13 +3898,13 @@ window.saResetOwnerPass=async function(bizId,bizName){
 // Which devices have signed in through the new logins (security update): owner / staff / kiosk
 function saDevicesHtml(list){
   if(!list.length)return '<div style="margin-top:6px;font-size:11px;color:var(--red);">🔐 No device signed in since the security update</div>';
-  var by={owner:[],staff:[],kiosk:[]};
+  var by={owner:[],team:[],staff:[],kiosk:[]};
   list.forEach(function(d){if(by[d.role])by[d.role].push(d);});
   var ago=function(t){var m=Math.round((Date.now()-(t||0))/60000);return m<60?m+'m ago':m<1440?Math.round(m/60)+'h ago':Math.round(m/1440)+'d ago';};
   var part=function(k,label){var L=by[k];if(!L.length)return '<span style="color:var(--muted);">'+label+' 0</span>';
     var last=Math.max.apply(null,L.map(function(d){return d.lastSeen||0;}));
     return '<strong style="color:var(--green);">'+label+' '+L.length+'</strong> <span style="color:var(--muted);">('+ago(last)+')</span>';};
-  return '<div style="margin-top:6px;font-size:11px;">🔐 Signed in since update: '+part('owner','Owner')+' · '+part('staff','Staff')+' · '+part('kiosk','Kiosk')+'</div>';
+  return '<div style="margin-top:6px;font-size:11px;">🔐 Signed in since update: '+part('owner','Owner')+' · '+part('team','Team')+' · '+part('staff','Staff')+' · '+part('kiosk','Kiosk')+'</div>';
 }
 
 window.saLoadDashboard=async function(){
@@ -3931,16 +4020,11 @@ var ksSelectedStaff=null, ksPinEntry='', ksSelfieData=null;
 var ksCountdownTimer=null, ksVideoStream=null;
 var ksMode='punch', ksLeaveReqId=null, ksLeaveIdleTimer=null, ksLeaveBusy=false;
 
-window.kioskLogin=async function(){
-  var code=(document.getElementById('kiosk-login-code').value||'').trim().toUpperCase();
-  var pin=(document.getElementById('kiosk-login-pin').value||'').trim();
-  if(!code)return toast('Enter company code',true);
-  if(!pin)return toast('Enter kiosk PIN',true);
-  setLoading(true,'Connecting…');
+// Signed in as the shop kiosk (company code + kiosk PIN on the sign-in form)
+async function kioskSignedIn(d){
+  var code=d.business.companyCode||'';
+  setLoading(true,'Opening kiosk…');
   try{
-    var d;
-    try{d=await apiLogin('kiosk',{companyCode:code,pin:pin});}
-    catch(e){setLoading(false);return toast(e.message||'Wrong Kiosk PIN',true);}
     localStorage.setItem('ap_kiosk_pinlen',String(d.kioskPinLength||4));
     var match=await fbGet('businesses/'+d.business.id).catch(function(){return null;})||d.business;
     ksBizId=d.business.id;ksBiz=match;
@@ -3956,20 +4040,18 @@ window.kioskLogin=async function(){
     ls.set('ap_kiosk_settings_cache',ksSettings);
     setLoading(false);
     document.getElementById('kiosk-biz-name').textContent=ksBiz.name||'';
-    document.getElementById('kiosk-login-code').value='';
-    document.getElementById('kiosk-login-pin').value='';
     ksReset();
     showScreen('screen-kiosk');
   }catch(e){setLoading(false);toast('Error: '+e.message,true);}
-};
+}
 
 function ksSignedOut(){
   ['ap_kiosk_session','ap_kiosk_biz_cache','ap_kiosk_staff_cache','ap_kiosk_settings_cache','ap_kiosk_pinlen'].forEach(function(k){localStorage.removeItem(k);});
   appSignOut();
   try{ksStopCamera();}catch(e){}
   ksBiz=null;ksBizId=null;ksStaffArr=[];ksSettings={};
-  showScreen('screen-kiosk-login');
-  toast('This kiosk needs to be signed in again — enter the company code and kiosk PIN',true);
+  showScreen('screen-landing');
+  toast('This kiosk needs to be signed in again — use the company code and kiosk PIN',true);
 }
 window.saveKioskPin=async function(){
   var pin=v('set-kiosk-pin');
@@ -4834,57 +4916,6 @@ window._boot       = boot;
 window._setLoading = setLoading;
 window._toast      = toast;
 
-// Device login — find business by ownerUser+ownerPass, save BIZ_ID, boot
-// ─────────────────────────────────────────────
-//  STAFF CONNECT — join via company code
-// ─────────────────────────────────────────────
-window.staffConnect = async function(){
-  const code = (document.getElementById('staff-company-code')?.value||'').trim().toUpperCase();
-  if(!code||code.length<4) return toast('Enter your company code',true);
-  setLoading(true,'Finding your company…');
-  try{
-    const match = (await authPost('company',{companyCode:code})).business;
-    if(match.archived){
-      setLoading(false);
-      return toast('This company account has been deactivated. Contact your employer.',true);
-    }
-    if(authClaims&&authClaims.biz!==match.id)await appSignOut();
-    BIZ_ID = match.id;
-    localStorage.setItem('ap_biz_id', BIZ_ID);
-    biz      = match;
-    staffArr = [];
-    ls.set('ap_biz_cache', biz);ls.set('ap_cache_biz', BIZ_ID);
-    ls.set('ap_staff_cache', staffArr);
-    setLoading(false);
-    toast('✓ Connected to '+biz.name+'!');
-    document.getElementById('login-biz-name').textContent = biz.name;
-    showScreen('screen-login');
-  }catch(e){
-    setLoading(false);
-    toast('Error: '+e.message, true);
-  }
-};
-
-window.deviceLogin = async function(){
-  const u  = document.getElementById('device-owner-user')?.value.trim().toLowerCase();
-  const pw = document.getElementById('device-owner-pass')?.value;
-  if(!u||!pw) return toast('Enter username and password', true);
-  setLoading(true,'Signing in…');
-  try {
-    const d = await apiLogin('owner',{username:u,password:pw});
-    await loadSignedInBiz(d.business.id);
-    setLoading(false);
-    toast('✓ Device connected!');
-    // Signed in as the owner: straight to the owner panel
-    document.getElementById('login-biz-name').textContent = biz.name;
-    showScreen('screen-owner');
-    openOwnerPanel();
-  } catch(e){
-    setLoading(false);
-    toast(e.message||'Username or password incorrect', true);
-  }
-};
-
 // ─────────────────────────────────────────────
 //  PWA — SERVICE WORKER + NOTIFICATIONS
 // ─────────────────────────────────────────────
@@ -5097,6 +5128,7 @@ window.saveOwnerPushPrefs=async function(){
 };
 // Owner panel opened: keep this device's registration current (new server key, deleted entry)
 async function ownerPushRefresh(){
+  if(TEAM)return; // owner notifications are the owner's
   try{
     if(!pushSupported()||Notification.permission!=='granted')return;
     const sub=await currentPushSub();if(!sub)return;
@@ -5172,16 +5204,16 @@ const DK_NAV=[['Daily',[['today','Today','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],[
 const DK_TITLES={today:'Today',attendance:'Attendance',analytics:'Analytics',requests:'Requests',fix:'Fix punches',payroll:'Payroll',advances:'Advances',staff:'Staff',settings:'Settings'};
 function deskShell(){
   dkEl('desk').innerHTML=`<aside class="dk-rail">
-    <div class="dk-logo"><div class="dk-mark">AP</div><div><b>AttendPro</b><small>Owner desk</small></div></div>
+    <div class="dk-logo"><div class="dk-mark">AP</div><div><b>AttendPro</b><small>${TEAM?ksEsc((TEAM.role||'Team')+' · '+TEAM.name):'Owner desk'}</small></div></div>
     <div class="dk-shop"><div class="dk-st"><span>● ONLINE</span><span>${ksEsc(APP_VERSION)}</span></div><b>${ksEsc(biz.name||'')}</b><span>Shop opens ${ksEsc(settings.punchInTime||'10:00')}</span><button class="dk-link" id="dk-switch" hidden onclick="openBizSwitcher()" style="justify-self:start;">⇄ Switch business</button></div>
     <div id="dk-nav"></div>
-    <div class="dk-bottom"><button class="dk-qp" onclick="deskQuickPunch()">＋ Quick punch</button>
+    <div class="dk-bottom"><button class="dk-qp" data-perm="punches" onclick="deskQuickPunch()">＋ Quick punch</button>
       <button class="dk-link" onclick="deskClassic(true)">Use classic view</button></div>
   </aside>
   <main class="dk-work"><div class="dk-cmd"><div class="dk-crumb">${ksEsc(biz.name||'')} / <b id="dk-crumb">Today</b></div><div class="dk-sp"></div>
     <button class="dk-kbtn" onclick="deskPalette()">⌕ <span>Search staff or jump to…</span><kbd>⌘K</kbd></button>
     <div class="dk-clock" id="dk-clock"></div>
-    <button class="dk-tb" onclick="deskQuickPunch()">＋ Punch</button><button class="dk-tb" onclick="openQuickAdvance()">₹ Advance</button>
+    <button class="dk-tb" data-perm="punches" onclick="deskQuickPunch()">＋ Punch</button><button class="dk-tb" data-perm="advances" onclick="openQuickAdvance()">₹ Advance</button>
     <button class="dk-tb dk-ic" onclick="deskToggleCtx()" title="Show or hide the activity panel" aria-label="Activity panel">▤</button>
     <button class="dk-tb dk-ic" onclick="toggleTheme()" title="Switch theme" aria-label="Switch theme">🌓</button>
     <button class="dk-tb dk-ic" onclick="openProfile()" title="Profile" aria-label="Profile">👤</button>
@@ -5197,15 +5229,18 @@ setInterval(()=>{if(DK.on&&DK.v==='today'&&!document.querySelector('.sheet-overl
 let dkCtxPref=null;
 window.deskToggleCtx=function(){const d=dkEl('desk');if(window.innerWidth<=1380){d.classList.toggle('dk-ctxwide');return;}d.classList.toggle('dk-noctx');dkCtxPref=!d.classList.contains('dk-noctx');};
 function dkNav(){const pend=(DK.data.pending||[]).length,fx=DK.data.fixCount||0;
-  dkEl('dk-nav').innerHTML=DK_NAV.map(([g,items])=>'<div class="dk-navg">'+g+'</div><nav class="dk-nav">'+items.map(([k,l,ic])=>{const n=k==='requests'?pend:k==='fix'?fx:0;
+  dkEl('dk-nav').innerHTML=DK_NAV.map(([g,all])=>[g,all.filter(([k])=>dkAllowed(k))]).filter(([,items])=>items.length).map(([g,items])=>'<div class="dk-navg">'+g+'</div><nav class="dk-nav">'+items.map(([k,l,ic])=>{const n=k==='requests'?pend:k==='fix'?fx:0;
     return '<a href="#'+k+'" class="'+(DK.v===k?'on':'')+'" onclick="return dkNavClick(event,\''+k+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+ic+'</svg>'+l+(n?'<span class="n">'+n+'</span>':'')+'</a>';}).join('')+'</nav>').join('');}
 // Sidebar items are real links (#payroll etc.): Cmd/Ctrl/Shift-click or middle-click opens the page
 // in a new tab or window; a plain click switches page here.
 window.dkNavClick=function(e,k){if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button>0)return true;e.preventDefault();deskGo(k);return false;};
 // Page from the address (#payroll), so a new tab or a reload opens on that page
-function dkHashView(){const h=decodeURIComponent(location.hash.slice(1));return DK_TITLES[h]?h:null;}
+function dkHashView(){const h=decodeURIComponent(location.hash.slice(1));return DK_TITLES[h]&&dkAllowed(h)?h:null;}
 function dkSetHash(v){try{if(location.hash!=='#'+v)history.replaceState(history.state,'',location.pathname+location.search+'#'+v);}catch(e){}}
-window.deskGo=function(v,opt){DK.v=v;Object.assign(DK,opt||{});dkSetHash(v);dkCloseModal();deskRender();window.scrollTo(0,0);};
+// Desk pages a team login may open (the owner: all)
+const DK_PERM={fix:'punches',payroll:'payroll',advances:'advances',requests:'inbox',settings:'punches'};
+function dkAllowed(v){return !DK_PERM[v]||can(DK_PERM[v]);}
+window.deskGo=function(v,opt){if(!dkAllowed(v))v='today';DK.v=v;Object.assign(DK,opt||{});dkSetHash(v);dkCloseModal();deskRender();window.scrollTo(0,0);};
 window.addEventListener('hashchange',()=>{const h=dkHashView();if(DK.on&&h&&h!==DK.v)deskGo(h);});
 let dkRendering=false;
 let dkRenderAgain=false,dkAgainLoud=false;
@@ -5261,11 +5296,11 @@ function dkCtx(){
   const ev=[];(DK.data.today||[]).forEach(r=>{dkSessions(r).forEach((s,i,arr)=>{if(s.in!=null)ev.push({m:s.in,c:'in',a:'→',t:'<b>'+ksEsc(dkName(r.staffId))+'</b> punched in'+(arr.length>1?' · session '+(i+1):'')});if(s.out!=null)ev.push({m:s.out,c:'out',a:'←',t:'<b>'+ksEsc(dkName(r.staffId))+'</b> punched out · '+dkHM(s.mins||s.out-s.in)});});});
   ev.sort((a,b)=>b.m-a.m);
   const pend=DK.data.pending||[];
-  dkEl('dk-ctx').innerHTML=`<div class="dk-blk"><h3>Quick punch <span class="dk-sp"></span><span class="dk-tag off">forgotten punches</span></h3>
+  dkEl('dk-ctx').innerHTML=`<div class="dk-blk" data-perm="punches"><h3>Quick punch <span class="dk-sp"></span><span class="dk-tag off">forgotten punches</span></h3>
     <select id="dk-qs" class="dk-inp" aria-label="Staff">${act.map(s=>'<option value="'+ksEsc(s.id)+'">'+ksEsc(s.name)+(recs[s.id]&&dkOpen(recs[s.id])?' — in shop':recs[s.id]?' — done':'')+'</option>').join('')}</select>
     <button class="dk-btn pri" style="justify-content:center" onclick="deskPunchFor(document.getElementById('dk-qs').value)">Add or edit today's punch</button></div>
   ${pend.length?`<div class="dk-blk"><h3>Waiting for you <span class="dk-tag warn">${pend.length}</span></h3>${pend.slice(0,6).map(r=>`<div class="dk-ap"><div class="dk-who">${dkAv(r.staffId)}<div><b>${ksEsc(r.staffName||dkName(r.staffId))}</b><small>${r.type==='advance'?'Advance '+dkInr(r.amount):'Leave '+ksEsc(r.from||'')+(r.to&&r.to!==r.from?' → '+ksEsc(r.to):'')} · ${r.ts?new Date(r.ts).toLocaleString('en-IN',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}):''}</small></div></div>
-    <div class="dk-row"><button class="dk-btn sm pri" onclick="approveReq('${ksEsc(r.id)}')">Approve</button><button class="dk-btn sm red" onclick="rejectReq('${ksEsc(r.id)}')">Reject</button><button class="dk-btn sm" onclick="deskGo('requests',{req:'${ksEsc(r.id)}'})">Details</button></div></div>`).join('')}</div>`:''}
+    <div class="dk-row" data-perm="${r.type==='advance'?'advances':'leave'}"><button class="dk-btn sm pri" onclick="approveReq('${ksEsc(r.id)}')">Approve</button><button class="dk-btn sm red" onclick="rejectReq('${ksEsc(r.id)}')">Reject</button><button class="dk-btn sm" onclick="deskGo('requests',{req:'${ksEsc(r.id)}'})">Details</button></div></div>`).join('')}</div>`:''}
   <div class="dk-blk" style="border-bottom:0"><h3>Today's activity <span class="dk-sp"></span><span class="dk-live">● LIVE</span></h3>
     ${ev.length?ev.slice(0,14).map(e=>`<div class="dk-ev"><span class="ico ${e.c}">${e.a}</span><div>${e.t}<small>${dkT12(e.m)}</small></div></div>`).join(''):'<div class="dk-mute" style="font-size:12.5px">No punches yet today.</div>'}</div>`;
 }
@@ -5349,7 +5384,7 @@ async function dkReq(){
   <div class="dk-split"><div class="dk-card">${all.sort((a,b)=>(a.status==='pending'?0:1)-(b.status==='pending'?0:1)||(b.ts||0)-(a.ts||0)).map(x=>`<div class="dk-li ${x.id===r.id?'sel':''}" onclick="deskGo('requests',{req:'${ksEsc(x.id)}'})">${dkAv(x.staffId)}<div class="x"><div style="display:flex;justify-content:space-between;gap:6px"><b>${ksEsc(x.staffName||dkName(x.staffId))}</b>${tag(x)}</div><div class="dk-mute" style="font-size:12px">${x.type==='advance'?'Advance '+dkInr(x.amount):'Leave '+ksEsc(x.from||'')}</div><div class="dk-mute" style="font-size:11px">${when(x)}</div></div></div>`).join('')}</div>
   <div class="dk-card"><div class="dk-ch">${dkAv(r.staffId)}<div><h2>${ksEsc(r.staffName||dkName(r.staffId))}</h2><span class="h">${r.type==='advance'?'Advance':'Leave'} · asked ${when(r)}</span></div><span class="dk-sp"></span>${tag(r)}</div>
   <div class="dk-cb" style="display:grid;gap:16px"><dl class="dk-kv">${extra}<dt>Reason</dt><dd>${ksEsc(r.reason||'—')}</dd>${r.ownerNote?'<dt>Your note</dt><dd>'+ksEsc(r.ownerNote)+'</dd>':''}</dl>
-  ${r.status==='pending'?`<div class="dk-row"><button class="dk-btn pri" onclick="approveReq('${ksEsc(r.id)}')">✓ Approve</button><button class="dk-btn red" onclick="rejectReq('${ksEsc(r.id)}')">Reject</button></div>`:''}</div></div></div>`;
+  ${r.status==='pending'?`<div class="dk-row" data-perm="${r.type==='advance'?'advances':'leave'}"><button class="dk-btn pri" onclick="approveReq('${ksEsc(r.id)}')">✓ Approve</button><button class="dk-btn red" onclick="rejectReq('${ksEsc(r.id)}')">Reject</button></div>`:''}</div></div></div>`;
 }
 
 // ── Fix + Settings: the existing pages, shown inside the desk ──
@@ -5568,18 +5603,18 @@ async function dkStaff(){
   const [cfgs,leds]=await Promise.all([Promise.all(L.map(s=>getSalaryCfg(s.id).catch(()=>defaultSalaryCfg()))),Promise.all(L.map(s=>fbGet(p.advLedger(s.id)).catch(()=>null)))]);
   dkEl('dk-page').innerHTML=`<div class="dk-ph"><div><h1>Staff</h1><p>Logins, salary and shift settings in one place.</p></div><div class="dk-sp"></div>
     <div class="dk-chips"><button class="dk-chip ${DK.stab==='active'?'on':''}" onclick="DK.stab='active';deskRender(true)">Active<b>${staffArr.filter(s=>s.active).length}</b></button><button class="dk-chip ${DK.stab==='inactive'?'on':''}" onclick="DK.stab='inactive';deskRender(true)">Inactive<b>${staffArr.filter(s=>!s.active).length}</b></button></div>
-    <button class="dk-btn pri" onclick="deskAddStaff()">＋ Add staff</button></div>
-  <div class="dk-card"><div class="dk-tw"><table class="dk-t"><thead><tr><th>Name</th><th>Login</th><th>Joined</th><th class="r">Salary</th><th>Duty time</th><th>Weekly off</th><th class="r">Owes</th><th></th></tr></thead><tbody>
-  ${L.map((s,i)=>{const c=cfgs[i]||{},b=leds[i]&&leds[i].balance>0?leds[i].balance:0;return `<tr class="k" onclick="deskStaffOpen('${ksEsc(s.id)}')"><td><div class="dk-who">${dkAv(s.id)}<b>${ksEsc(s.name)}</b></div></td><td class="dk-mute">@${ksEsc(s.username||'')}</td><td>${ksEsc(s.joiningDate||'—')}</td><td class="r">${c.base?dkInr(c.base):'<span class="dk-bad">not set</span>'}</td><td>${ksEsc(dutyText(c))}<div class="dk-mute" style="font-size:11.5px">paid on ${c.standardHours||calcAutoStdHoursFromCfg(c)}h/day</div></td><td>${c.weeklyOff>=0?DOW_SHORT[c.weeklyOff]:'—'}</td><td class="r">${b?'<span class="dk-acc">'+dkInr(b)+'</span>':'—'}</td><td class="r"><button class="dk-btn sm">Open</button></td></tr>`;}).join('')||'<tr><td colspan="8" class="dk-empty">Nobody here</td></tr>'}</tbody></table></div></div>`;
+    <button class="dk-btn pri" data-perm="staff" onclick="deskAddStaff()">＋ Add staff</button></div>
+  <div class="dk-card"><div class="dk-tw"><table class="dk-t"><thead><tr><th>Name</th><th>Login</th><th>Joined</th><th class="r" data-perm="pay">Salary</th><th>Duty time</th><th>Weekly off</th><th class="r" data-perm="money">Owes</th><th></th></tr></thead><tbody>
+  ${L.map((s,i)=>{const c=cfgs[i]||{},b=leds[i]&&leds[i].balance>0?leds[i].balance:0;return `<tr class="k" onclick="deskStaffOpen('${ksEsc(s.id)}')"><td><div class="dk-who">${dkAv(s.id)}<b>${ksEsc(s.name)}</b></div></td><td class="dk-mute">@${ksEsc(s.username||'')}</td><td>${ksEsc(s.joiningDate||'—')}</td><td class="r" data-perm="pay">${c.base?dkInr(c.base):'<span class="dk-bad">not set</span>'}</td><td>${ksEsc(dutyText(c))}<div class="dk-mute" style="font-size:11.5px">paid on ${c.standardHours||calcAutoStdHoursFromCfg(c)}h/day</div></td><td>${c.weeklyOff>=0?DOW_SHORT[c.weeklyOff]:'—'}</td><td class="r" data-perm="money">${b?'<span class="dk-acc">'+dkInr(b)+'</span>':'—'}</td><td class="r"><button class="dk-btn sm">Open</button></td></tr>`;}).join('')||'<tr><td colspan="8" class="dk-empty">Nobody here</td></tr>'}</tbody></table></div></div>`;
 }
 window.deskStaffOpen=function(sid){const s=staffArr.find(x=>x.id===sid);if(!s)return;const q=`'${ksEsc(s.id)}'`;
   dkModal(`<header>${dkAv(s.id)}<div class="dk-sp"><h3>${ksEsc(s.name)}</h3><div class="dk-mute">@${ksEsc(s.username||'')} · joined ${ksEsc(s.joiningDate||'—')} · ${s.active?'Active':'Inactive'}</div><div class="dk-mute">${s.email?'✉️ '+ksEsc(s.email):'No email saved'}</div><div class="dk-mute" id="dk-sbank"></div></div><button class="dk-xb" onclick="dkCloseModal()" aria-label="Close">×</button></header>
   <div class="bd"><div class="dk-grid2">
-    <button class="dk-btn" onclick="dkCloseModal();openSalarySettings(${q})">₹ Salary & shift settings</button><button class="dk-btn" onclick="dkCloseModal();editPin(${q})">Change PIN</button>
-    <button class="dk-btn" onclick="dkCloseModal();editStaffName(${q})">✏️ Rename</button><button class="dk-btn" onclick="dkCloseModal();editJoiningDate(${q})">📅 Joining date</button>
-    <button class="dk-btn" onclick="dkCloseModal();editStaffEmail(${q})">✉️ ${s.email?'Change email':'Add email'}</button><button class="dk-btn" onclick="dkCloseModal();editStaffBank(${q})">🏦 Bank details</button>
-    <button class="dk-btn" onclick="dkCloseModal();deskGo('payroll',{sel:${q}})">See payroll</button><button class="dk-btn" onclick="dkCloseModal();DK.advSel=${q};deskGo('advances')">See advances</button></div></div>
-  <footer><button class="dk-btn ${s.active?'red':''}" onclick="dkCloseModal();toggleStaff(${q})">${s.active?'Disable':'Enable'}</button><button class="dk-btn red" onclick="dkCloseModal();deleteStaff(${q},'${ksEsc(s.name).replace(/'/g,'&#39;')}')">🗑️ Delete</button><span class="dk-sp"></span><button class="dk-btn" onclick="dkCloseModal()">Close</button></footer>`);loadBanks().then(B=>{const e=dkEl('dk-sbank');if(e)e.innerHTML=bankLine(B[sid])||'No bank details';}).catch(()=>{});};
+    <button class="dk-btn" data-perm="salary" onclick="dkCloseModal();openSalarySettings(${q})">₹ Salary & shift settings</button><button class="dk-btn" data-perm="staff" onclick="dkCloseModal();editPin(${q})">Change PIN</button>
+    <button class="dk-btn" data-perm="staff" onclick="dkCloseModal();editStaffName(${q})">✏️ Rename</button><button class="dk-btn" data-perm="staff" onclick="dkCloseModal();editJoiningDate(${q})">📅 Joining date</button>
+    <button class="dk-btn" data-perm="staff" onclick="dkCloseModal();editStaffEmail(${q})">✉️ ${s.email?'Change email':'Add email'}</button><button class="dk-btn" data-perm="bank" onclick="dkCloseModal();editStaffBank(${q})">🏦 Bank details</button>
+    <button class="dk-btn" data-perm="payroll" onclick="dkCloseModal();deskGo('payroll',{sel:${q}})">See payroll</button><button class="dk-btn" data-perm="advances" onclick="dkCloseModal();DK.advSel=${q};deskGo('advances')">See advances</button></div></div>
+  <footer><button class="dk-btn ${s.active?'red':''}" data-perm="staff" onclick="dkCloseModal();toggleStaff(${q})">${s.active?'Disable':'Enable'}</button><button class="dk-btn red" data-perm="owner" onclick="dkCloseModal();deleteStaff(${q},'${ksEsc(s.name).replace(/'/g,'&#39;')}')">🗑️ Delete</button><span class="dk-sp"></span><button class="dk-btn" onclick="dkCloseModal()">Close</button></footer>`);loadBanks().then(B=>{const e=dkEl('dk-sbank');if(e)e.innerHTML=bankLine(B[sid])||'No bank details';}).catch(()=>{});};
 window.deskAddStaff=function(){dkModal(`<header><div class="dk-sp"><h3>Add staff</h3></div><button class="dk-xb" onclick="dkCloseModal()" aria-label="Close">×</button></header>
   <div class="bd"><div class="dk-field"><label for="dk-an">Full name</label><input id="dk-an" class="dk-inp" placeholder="e.g. Ramesh Kumar"></div>
   <div class="dk-f2"><div class="dk-field"><label for="dk-au">Username</label><input id="dk-au" class="dk-inp" autocapitalize="off" placeholder="ramesh"></div><div class="dk-field"><label for="dk-ap">4-digit PIN</label><input id="dk-ap" class="dk-inp" type="tel" maxlength="4" placeholder="1234"></div></div>
@@ -5692,9 +5727,9 @@ function dkModal(h){const m=dkEl('dk-modal');m.innerHTML=h;m.style.width='';dkEl
 function dkCloseModal(){const s=dkEl('dk-scrim');if(s)s.classList.remove('on');}
 window.dkCloseModal=dkCloseModal;
 window.deskPalette=function(){if(!DK.on)return;const act=staffArr.filter(s=>s.active);
-  const items=[...Object.entries(DK_TITLES).map(([k,l])=>({t:'Go to '+l,k:'page',run:()=>deskGo(k)})),
-    ...act.flatMap(s=>[{t:s.name+' — payroll',k:'staff',sid:s.id,run:()=>deskGo('payroll',{sel:s.id})},{t:s.name+' — today\'s punch',k:'staff',sid:s.id,run:()=>deskPunchFor(s.id)},{t:s.name+' — settings',k:'staff',sid:s.id,run:()=>deskStaffOpen(s.id)}]),
-    {t:'Give an advance',k:'action',run:()=>openQuickAdvance()},{t:'Use classic view',k:'action',run:()=>deskClassic(true)}];
+  const items=[...Object.entries(DK_TITLES).filter(([k])=>dkAllowed(k)).map(([k,l])=>({t:'Go to '+l,k:'page',run:()=>deskGo(k)})),
+    ...act.flatMap(s=>[can('payroll')&&{t:s.name+' — payroll',k:'staff',sid:s.id,run:()=>deskGo('payroll',{sel:s.id})},can('punches')&&{t:s.name+' — today\'s punch',k:'staff',sid:s.id,run:()=>deskPunchFor(s.id)},{t:s.name+' — settings',k:'staff',sid:s.id,run:()=>deskStaffOpen(s.id)}].filter(Boolean)),
+    can('advances')&&{t:'Give an advance',k:'action',run:()=>openQuickAdvance()},{t:'Use classic view',k:'action',run:()=>deskClassic(true)}].filter(Boolean);
   dkModal('<div class="dk-pal"><input id="dk-pq" placeholder="Type a name or a page…" aria-label="Search"><div class="res" id="dk-pr"></div></div>');dkEl('dk-modal').style.width='min(560px,100%)';
   let sel=0,cur=items;const draw=()=>{const q=dkEl('dk-pq').value.toLowerCase().split(/\s+/).filter(Boolean);cur=items.filter(x=>{const t=x.t.toLowerCase();return q.every(w=>t.includes(w));}).slice(0,9);sel=Math.max(0,Math.min(sel,cur.length-1));
     dkEl('dk-pr').innerHTML=cur.map((x,i)=>`<div class="it ${i===sel?'on':''}" data-i="${i}">${x.sid?dkAv(x.sid):'<span class="dk-av" style="background:var(--s3);color:var(--muted)">→</span>'}<span>${ksEsc(x.t)}</span><span class="k">${x.k}</span></div>`).join('')||'<div class="dk-empty">No match</div>';
@@ -5710,6 +5745,8 @@ window.deskRender=deskRender;
 window.DK=DK;
 deskSync();
 
+// Team logins: actions refused without the matching tick (all functions are defined by now; boot waits for sign-in first)
+guardTeamActions();
 </script>
 
 </head>
@@ -6300,11 +6337,22 @@ body.dk-body .sheet{border-radius:20px}
      LANDING
 ══════════════════════════════════ -->
 <div class="screen" id="screen-landing">
-  <div style="padding:48px 24px 24px;text-align:center;">
+  <div style="padding:40px 24px 18px;text-align:center;">
     <div class="landing-logo">AP</div>
-    <div style="font-family:var(--fh);font-size:28px;font-weight:800;letter-spacing:-1px;margin-bottom:8px;">Manage your staff<br><span style="background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;">the smart way</span></div>
-    <div style="color:var(--muted);font-size:14px;line-height:1.6;max-width:320px;margin:0 auto 14px;">Attendance, payroll, leaves & advances — all in one place. Built for small businesses.</div>
-    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;margin-bottom:20px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.36.0</span>
+    <div style="font-family:var(--fh);font-size:26px;font-weight:800;letter-spacing:-1px;margin-bottom:6px;">AttendPro</div>
+    <span style="display:inline-block;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));border-radius:20px;padding:5px 16px;letter-spacing:.5px;box-shadow:0 4px 14px rgba(245,166,35,.35);">v1.37.0</span>
+  </div>
+  <div style="padding:0 16px 22px;max-width:400px;margin:0 auto;">
+    <div class="card">
+      <div class="card-title" style="text-align:center;">Sign in</div>
+      <div class="form-group"><label class="form-label">Login ID</label><input class="form-input" id="signin-id" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="username" onkeydown="if(event.key==='Enter')document.getElementById('signin-pass').focus()"></div>
+      <div class="form-group"><label class="form-label">Password or PIN</label><input type="password" class="form-input" id="signin-pass" autocomplete="current-password" onkeydown="if(event.key==='Enter')signIn()"></div>
+      <button class="btn btn-primary" onclick="signIn()" style="font-size:15px;">Sign In →</button>
+      <div id="signin-choose"></div>
+      <details class="forgot-pw"><summary>Forgot password?</summary>
+      <div>• <b>Owner:</b> still signed in on another phone or computer, or in a linked business? Open <b>Settings → Security → Owner Password</b> there and set a new one — the old password isn't needed. Signed out everywhere? AppCentrik support can set a new one.<br>• <b>HR, accountant, manager:</b> ask the owner — Settings → Team Logins.<br>• <b>Staff:</b> ask the owner or HR for a new PIN.</div></details>
+    </div>
+    <p style="font-size:12px;color:var(--muted);text-align:center;line-height:1.6;margin-top:10px;">Staff: your username and 4-digit PIN.<br>Shop's shared kiosk phone: the company code and kiosk PIN.</p>
   </div>
   <div class="feature-grid">
     <div class="feature-card"><div class="feature-icon">👁️</div><div class="feature-title">Selfie Proof</div><div class="feature-desc">Anti-proxy attendance with photo verification</div></div>
@@ -6312,11 +6360,8 @@ body.dk-body .sheet{border-radius:20px}
     <div class="feature-card"><div class="feature-icon">📋</div><div class="feature-title">Leave Mgmt</div><div class="feature-desc">Staff requests, you approve or reject instantly</div></div>
     <div class="feature-card"><div class="feature-icon">☁️</div><div class="feature-title">Cloud Sync</div><div class="feature-desc">Real-time Firebase sync across all devices</div></div>
   </div>
-  <div style="padding:0 16px 48px;display:flex;flex-direction:column;gap:10px;">
-    <button class="btn btn-primary" onclick="showScreen('screen-staff-connect')" style="font-size:16px;padding:16px;">👤 I'm Staff — Join My Company</button>
-    <button class="btn btn-secondary" onclick="showScreen('screen-device-login')">🔐 Owner Login</button>
-    <button class="btn btn-ghost" onclick="showScreen('screen-kiosk-login')" style="font-size:14px;color:var(--text);border:1.5px solid var(--border);">🖥️ Kiosk — Shared Device</button>
-    <button class="btn btn-ghost" onclick="showScreen('screen-setup')" style="font-size:13px;color:var(--muted);">🏢 Set Up a New Business</button>
+  <div style="padding:0 16px 48px;display:flex;flex-direction:column;gap:10px;max-width:400px;margin:0 auto;">
+    <button class="btn btn-ghost" onclick="showScreen('screen-setup')" style="font-size:13px;color:var(--muted);">🏢 Set up a new business</button>
   </div>
 </div>
 
@@ -6348,86 +6393,6 @@ body.dk-body .sheet{border-radius:20px}
       <div class="form-group"><label class="form-label">Company Code (4–10 chars)</label><input class="form-input" id="setup-company-code" placeholder="e.g. AMAR24" autocapitalize="characters" autocorrect="off" style="font-family:var(--fh);font-weight:700;letter-spacing:2px;font-size:18px;text-transform:uppercase;"></div>
     </div>
     <button class="btn btn-primary" onclick="completeSetup()" style="font-size:15px;">Create Business →</button>
-  </div>
-</div>
-
-<!-- ══════════════════════════════════
-     STAFF CONNECT (new staff device)
-══════════════════════════════════ -->
-<div class="screen" id="screen-staff-connect">
-  <div class="top-bar">
-    <div><div class="tb-title">AttendPro</div><div class="tb-sub">Join Your Company</div></div>
-    <button class="btn btn-ghost btn-sm" onclick="showScreen('screen-landing')">← Back</button>
-  </div>
-  <div style="padding:28px 20px;max-width:360px;margin:0 auto;">
-    <div style="font-size:54px;text-align:center;margin-bottom:14px;">👋</div>
-    <div class="section-title" style="text-align:center;">Enter Company Code</div>
-    <div class="section-sub" style="text-align:center;margin-bottom:28px;">Ask your employer for the company code. You only need to do this once.</div>
-    <div class="form-group">
-      <input class="form-input" id="staff-company-code" placeholder="e.g. AMAR24"
-        autocapitalize="characters" autocorrect="off" autocomplete="off" spellcheck="false"
-        style="font-family:var(--fh);font-weight:800;letter-spacing:4px;font-size:24px;text-align:center;text-transform:uppercase;"
-        oninput="this.value=this.value.toUpperCase()"
-        onkeydown="if(event.key==='Enter')staffConnect()">
-    </div>
-    <button class="btn btn-primary" onclick="staffConnect()" style="font-size:15px;padding:15px;">Join Company →</button>
-    <p style="text-align:center;font-size:12px;color:var(--muted);margin-top:16px;">This connects your phone to your employer's business. Your attendance data goes to them.</p>
-  </div>
-</div>
-
-<!-- ══════════════════════════════════
-     DEVICE LOGIN (owner on new device)
-══════════════════════════════════ -->
-<div class="screen" id="screen-device-login">
-  <div class="top-bar">
-    <div><div class="tb-title">AttendPro</div><div class="tb-sub">Connect this device</div></div>
-    <button class="btn btn-ghost btn-sm" onclick="showScreen('screen-landing')">← Back</button>
-  </div>
-  <div style="padding:28px 20px;max-width:360px;margin:0 auto;">
-    <div style="font-size:44px;text-align:center;margin-bottom:14px;">🔐</div>
-    <div class="section-title" style="text-align:center;">Owner Login</div>
-    <div class="section-sub" style="text-align:center;margin-bottom:24px;">Sign in with your owner username and password.</div>
-    <div class="form-group"><label class="form-label">Owner Username</label><input class="form-input" id="device-owner-user" placeholder="e.g. rahul" autocapitalize="off" autocorrect="off"></div>
-    <div class="form-group"><label class="form-label">Password</label><input type="password" class="form-input" id="device-owner-pass" onkeydown="if(event.key==='Enter')deviceLogin()"></div>
-    <button class="btn btn-primary" onclick="deviceLogin()" style="font-size:15px;">Sign In →</button>
-    <p style="text-align:center;font-size:12px;color:var(--muted);margin-top:14px;">Only once per device — it stays signed in. Linked businesses open from the same sign-in.</p>
-    <details class="forgot-pw"><summary>Forgot password?</summary>
-      <div>• Still signed in on another phone or computer, or in a linked business? Open <b>Settings → Security → Owner Password</b> there and set a new one — the old password isn't needed.<br>• Signed out everywhere? AppCentrik support can set a new password for you.</div></details>
-  </div>
-</div>
-
-<!-- ══════════════════════════════════
-     STAFF LOGIN
-══════════════════════════════════ -->
-<div class="screen" id="screen-login">
-  <div class="top-bar">
-    <div><div class="tb-title" id="login-biz-name">AttendPro</div><div class="tb-sub">Staff Login</div></div>
-    <button class="btn btn-ghost btn-sm" onclick="goOwnerLogin()">🔐 Owner</button>
-  </div>
-  <div style="padding:24px 20px;max-width:360px;margin:0 auto;">
-    <div id="login-step-user">
-      <div class="section-title" style="text-align:center;">Who are you?</div>
-      <div class="section-sub" style="text-align:center;">Enter your username</div>
-      <div class="form-group"><input class="form-input" id="login-username" placeholder="Username" style="font-size:18px;text-align:center;font-family:var(--fh);font-weight:700;letter-spacing:1px;" autocapitalize="off" autocorrect="off" onkeydown="if(event.key==='Enter')submitUsername()"></div>
-      <button class="btn btn-primary" onclick="submitUsername()">Continue →</button>
-    </div>
-    <div id="login-step-pin" style="display:none;">
-      <div style="text-align:center;margin-bottom:6px;">
-        <div style="font-size:44px;margin-bottom:10px;">👤</div>
-        <div class="section-title" id="pin-hi">Hi!</div>
-        <div class="section-sub">Enter your 4-digit PIN</div>
-      </div>
-      <div style="max-width:300px;margin:0 auto;">
-        <div class="pin-dots"><div class="pin-dot" id="pd0"></div><div class="pin-dot" id="pd1"></div><div class="pin-dot" id="pd2"></div><div class="pin-dot" id="pd3"></div></div>
-        <div class="pin-grid" id="pin-grid">
-          <button class="pin-key" onclick="pinKey('1')">1</button><button class="pin-key" onclick="pinKey('2')">2</button><button class="pin-key" onclick="pinKey('3')">3</button>
-          <button class="pin-key" onclick="pinKey('4')">4</button><button class="pin-key" onclick="pinKey('5')">5</button><button class="pin-key" onclick="pinKey('6')">6</button>
-          <button class="pin-key" onclick="pinKey('7')">7</button><button class="pin-key" onclick="pinKey('8')">8</button><button class="pin-key" onclick="pinKey('9')">9</button>
-          <button class="pin-key empty"></button><button class="pin-key" onclick="pinKey('0')">0</button><button class="pin-key del" onclick="pinDel()">⌫</button>
-        </div>
-      </div>
-      <button class="btn btn-ghost" style="margin-top:14px;" onclick="backToUser()">← Back</button>
-    </div>
   </div>
 </div>
 
@@ -6518,22 +6483,10 @@ body.dk-body .sheet{border-radius:20px}
      OWNER PANEL
 ══════════════════════════════════ -->
 <div class="screen" id="screen-owner">
-  <!-- Owner Login -->
-  <div id="owner-login-wrap" style="padding:28px 20px;max-width:360px;margin:0 auto;">
-    <div style="font-size:48px;text-align:center;margin-bottom:12px;">🔐</div>
-    <div class="section-title" style="text-align:center;">Owner Login</div>
-    <div class="section-sub" style="text-align:center;margin-bottom:22px;">Enter your credentials</div>
-    <div class="form-group"><label class="form-label">Username</label><input class="form-input" id="owner-user-inp" autocapitalize="off"></div>
-    <div class="form-group"><label class="form-label">Password</label><input type="password" class="form-input" id="owner-pass-inp" onkeydown="if(event.key==='Enter')ownerLogin()"></div>
-    <button class="btn btn-primary" onclick="ownerLogin()">Login</button>
-    <details class="forgot-pw"><summary>Forgot password?</summary>
-      <div>• Still signed in on another phone or computer, or in a linked business? Open <b>Settings → Security → Owner Password</b> there and set a new one — the old password isn't needed.<br>• Signed out everywhere? AppCentrik support can set a new password for you.</div></details>
-    <div style="margin-top:12px;text-align:center;"><button class="btn btn-ghost btn-sm" style="display:inline-flex;" onclick="backToStaffLogin()">← Staff Login</button></div>
-  </div>
   <!-- Owner Panel -->
   <div id="owner-panel-wrap" style="display:none;">
     <div class="top-bar">
-      <div><div class="tb-title" id="owner-biz-title">AttendPro</div><div class="tb-sub">Owner Panel <button class="tb-switch" id="owner-switch-btn" hidden onclick="openBizSwitcher()">⇄ Switch business</button></div></div>
+      <div><div class="tb-title" id="owner-biz-title">AttendPro</div><div class="tb-sub"><span id="owner-panel-who">Owner Panel</span> <button class="tb-switch" id="owner-switch-btn" hidden onclick="openBizSwitcher()">⇄ Switch business</button></div></div>
       <div style="display:flex;align-items:center;gap:8px;">
         <button class="btn btn-ghost btn-sm" onclick="toggleTheme()" id="theme-btn" style="padding:7px 10px;font-size:15px;">☀️</button>
         <button class="btn btn-ghost btn-sm" onclick="openProfile()" style="padding:7px 10px;">👤</button>
@@ -6542,19 +6495,19 @@ body.dk-body .sheet{border-radius:20px}
     </div>
     <div class="tabs" id="owner-tabs">
       <button class="tab active" onclick="showOwnerTab('today',this)">Today</button>
-      <button class="tab" onclick="showOwnerTab('inbox',this)" id="owner-inbox-tab">Inbox</button>
+      <button class="tab" data-perm="inbox" onclick="showOwnerTab('inbox',this)" id="owner-inbox-tab">Inbox</button>
       <button class="tab" onclick="showOwnerTab('reports',this)">Reports</button>
-      <button class="tab" onclick="showOwnerTab('fix',this)">🛠️ Fix</button>
-      <button class="tab" data-tab="payroll" onclick="showOwnerTab('payroll',this)">💰 Payroll</button>
+      <button class="tab" data-perm="punches" onclick="showOwnerTab('fix',this)">🛠️ Fix</button>
+      <button class="tab" data-tab="payroll" data-perm="money" onclick="showOwnerTab('payroll',this)">💰 Payroll</button>
       <button class="tab" onclick="showOwnerTab('staff',this)">Staff</button>
-      <button class="tab" onclick="showOwnerTab('settings',this)">Settings</button>
+      <button class="tab" data-perm="punches" onclick="showOwnerTab('settings',this)">Settings</button>
     </div>
     <!-- TODAY -->
     <div class="page active" id="owner-today">
       <div id="owner-today-content"></div>
       <div style="display:flex;gap:10px;margin-top:4px;">
-        <button class="btn btn-ghost" onclick="openQuickAdvance()" style="flex:1;border-color:var(--accent);color:var(--accent);font-size:12px;">💵 Give Advance</button>
-        <button class="btn btn-ghost" onclick="showOwnerTab('inbox',document.getElementById('owner-inbox-tab'))" style="flex:1;font-size:12px;" id="quick-inbox-btn">📬 Inbox</button>
+        <button class="btn btn-ghost" data-perm="advances" onclick="openQuickAdvance()" style="flex:1;border-color:var(--accent);color:var(--accent);font-size:12px;">💵 Give Advance</button>
+        <button class="btn btn-ghost" data-perm="inbox" onclick="showOwnerTab('inbox',document.getElementById('owner-inbox-tab'))" style="flex:1;font-size:12px;" id="quick-inbox-btn">📬 Inbox</button>
       </div>
     </div>
     <!-- INBOX -->
@@ -6607,7 +6560,7 @@ body.dk-body .sheet{border-radius:20px}
     </div>
     <!-- PAYROLL -->
     <div class="page" id="owner-payroll">
-      <div class="card">
+      <div class="card" data-perm="payroll">
         <div class="card-title">Payroll Calculator</div>
         <div class="two-col">
           <div class="form-group" style="margin-bottom:0;"><label class="form-label">Staff</label>
@@ -6622,11 +6575,11 @@ body.dk-body .sheet{border-radius:20px}
         </div>
         <div id="pay-month-badge" class="pay-month-badge" style="display:none;"></div>
       </div>
-      <div class="card"><details id="inc-bulk" ontoggle="if(this.open)renderIncentiveBulk()">
+      <div class="card" data-perm="payroll"><details id="inc-bulk" ontoggle="if(this.open)renderIncentiveBulk()">
         <summary class="card-title" style="cursor:pointer;margin-bottom:0;">🎯 Sales Incentive — all staff <span style="text-transform:none;letter-spacing:0;font-weight:400;">· <span id="inc-bulk-month"></span> · enter everyone's at once · tap to open</span></summary>
         <div id="inc-bulk-body" style="margin-top:12px;"></div>
       </details></div>
-      <div id="payroll-output" style="display:none;">
+      <div id="payroll-output" data-perm="payroll" style="display:none;">
         <div class="pc-cols pc-pay"><div class="pc-col pc-sticky">
         <div class="pay-hero">
           <div class="pay-amount" id="pay-net-amount">₹0</div>
@@ -6695,10 +6648,10 @@ body.dk-body .sheet{border-radius:20px}
         </div></div>
       </div>
       <div class="pc-cols pc-pay"><div class="pc-col">
-      <div class="card"><div class="card-title" id="pay-history-title">Payment History</div><div class="scroll-list" id="pay-history-list"><p style="color:var(--muted);font-size:13px;">No payments yet</p></div></div>
+      <div class="card" data-perm="payroll"><div class="card-title" id="pay-history-title">Payment History</div><div class="scroll-list" id="pay-history-list"><p style="color:var(--muted);font-size:13px;">No payments yet</p></div></div>
       <!-- Advance tracker -->
       </div><div class="pc-col">
-      <div class="card"><details id="adv-details">
+      <div class="card" data-perm="advances"><details id="adv-details">
         <summary class="card-title" style="cursor:pointer;margin-bottom:0;">💸 Advances <span style="text-transform:none;letter-spacing:0;font-weight:400;">· give an advance, see all advances · tap to open</span></summary>
         <div style="margin-top:14px;">
         <div class="form-group"><label class="form-label">Staff</label><select class="form-input form-select" id="adv-staff-sel" onchange="renderAdvList()"></select></div>
@@ -6716,7 +6669,7 @@ body.dk-body .sheet{border-radius:20px}
     <!-- STAFF -->
     <div class="page" id="owner-staff">
       <div class="pc-cols pc-staff"><div class="pc-col">
-      <div class="card">
+      <div class="card" data-perm="staff">
         <div class="card-title">Add New Staff</div>
         <div class="form-group"><label class="form-label">Full Name</label><input class="form-input" id="ns-name" placeholder="e.g. Ramesh Kumar"></div>
         <div class="two-col">
@@ -6738,7 +6691,7 @@ body.dk-body .sheet{border-radius:20px}
     <!-- SETTINGS -->
     <div class="page" id="owner-settings">
       <p style="font-size:12px;color:var(--muted);margin:2px 4px 12px;">Tap a section to open it.</p>
-      <details class="set-group">
+      <details class="set-group" data-perm="owner">
         <summary><span class="sg-icon">🏪</span><span class="sg-text"><span class="sg-title">Business</span><span class="sg-sub">Name, location, punch-in time, store GPS</span></span></summary>
         <div class="sg-body">
       <div class="card">
@@ -6765,7 +6718,7 @@ body.dk-body .sheet{border-radius:20px}
       </div><!-- /card store location -->
         </div>
       </details>
-      <details class="set-group" id="set-notif-group" ontoggle="if(this.open)renderOwnerPush()">
+      <details class="set-group" data-perm="owner" id="set-notif-group" ontoggle="if(this.open)renderOwnerPush()">
         <summary><span class="sg-icon">🔔</span><span class="sg-text"><span class="sg-title">Notifications</span><span class="sg-sub">Alerts on your phone: requests, 11:20 who's in, day end</span></span></summary>
         <div class="sg-body">
       <div class="card">
@@ -6794,7 +6747,7 @@ body.dk-body .sheet{border-radius:20px}
       </div>
         </div>
       </details>
-      <details class="set-group" id="set-ai-group" ontoggle="if(this.open)renderBots()">
+      <details class="set-group" data-perm="owner" id="set-ai-group" ontoggle="if(this.open)renderBots()">
         <summary><span class="sg-icon">🤖</span><span class="sg-text"><span class="sg-title">AI Assistant Access</span><span class="sg-sub">Let an AI assistant (Hermes) check attendance and salaries</span></span></summary>
         <div class="sg-body">
       <div class="card">
@@ -6809,10 +6762,10 @@ body.dk-body .sheet{border-radius:20px}
       </div>
         </div>
       </details>
-      <details class="set-group">
+      <details class="set-group" data-perm="punches">
         <summary><span class="sg-icon">💰</span><span class="sg-text"><span class="sg-title">Pay, Holidays &amp; Leave</span><span class="sg-sub">Pay rules, yearly holiday list, staff leave</span></span></summary>
         <div class="sg-body">
-      <div class="card">
+      <div class="card" data-perm="owner">
         <div class="card-title">💰 Pay Rules</div>
         <div class="form-group"><label class="form-label">Weekly Offs</label>
           <select class="form-input form-select" id="set-wo-paid">
@@ -6873,7 +6826,7 @@ body.dk-body .sheet{border-radius:20px}
       </div><!-- /card mark holiday -->
         </div>
       </details>
-      <details class="set-group">
+      <details class="set-group" data-perm="punches">
         <summary><span class="sg-icon">🕒</span><span class="sg-text"><span class="sg-title">Attendance</span><span class="sg-sub">Add a punch manually</span></span></summary>
         <div class="sg-body">
       <div class="card">
@@ -6886,7 +6839,7 @@ body.dk-body .sheet{border-radius:20px}
         </div>
         <button class="btn btn-primary" onclick="manualEntry()">Save Entry</button>
       </div><!-- /card manual entry -->
-      <div class="card">
+      <div class="card" data-perm="owner">
         <div class="card-title">⚡ Speed up the app</div>
         <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">Older selfies were saved at full camera size and make every month slow to load. This shrinks the stored photos of past days to the same small size new photos use (faces stay clear). It can't be undone and may take a few minutes — keep this page open.</p>
         <button class="btn btn-primary btn-sm" id="shrink-btn" onclick="shrinkStoredSelfies()">Shrink stored photos</button>
@@ -6894,7 +6847,7 @@ body.dk-body .sheet{border-radius:20px}
       </div>
         </div>
       </details>
-      <details class="set-group">
+      <details class="set-group" data-perm="owner">
         <summary><span class="sg-icon">📲</span><span class="sg-text"><span class="sg-title">Staff Phones &amp; Shop Phone</span><span class="sg-sub">Company code, business ID, store QR, kiosk PIN</span></span></summary>
         <div class="sg-body">
       <div class="card">
@@ -6931,7 +6884,7 @@ body.dk-body .sheet{border-radius:20px}
       </div><!-- /card kiosk pin -->
         </div>
       </details>
-      <details class="set-group">
+      <details class="set-group" data-perm="owner">
         <summary><span class="sg-icon">🔐</span><span class="sg-text"><span class="sg-title">Security</span><span class="sg-sub">Owner password · linked businesses</span></span></summary>
         <div class="sg-body">
       <div class="card">
@@ -6951,36 +6904,45 @@ body.dk-body .sheet{border-radius:20px}
       </div><!-- /card linked -->
         </div>
       </details>
+      <details class="set-group" data-perm="owner" ontoggle="if(this.open)renderTeam()">
+        <summary><span class="sg-icon">👥</span><span class="sg-text"><span class="sg-title">Team Logins</span><span class="sg-sub">HR, accountant, manager — own login, only what you tick</span></span></summary>
+        <div class="sg-body">
+      <div class="card">
+        <div class="card-title">👥 Team Logins</div>
+        <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">Give HR, your accountant or a manager their own login. They sign in on the same screen as everyone, with their login ID and password, and see only what you tick. Everyone can view attendance and reports. Business settings, pay rules, kiosk PIN, bot logins, team logins and deleting staff stay yours only.</p>
+        <div id="team-list"></div>
+        <button class="btn btn-secondary btn-sm" onclick="teamEdit()">＋ Add Team Login</button>
+      </div>
+      <div class="card" id="team-form" style="display:none;">
+        <div class="card-title" id="team-form-title">New Team Login</div>
+        <div class="form-group"><label class="form-label">Name</label><input class="form-input" id="tm-name" placeholder="e.g. Priya"></div>
+        <div class="two-col">
+          <div class="form-group"><label class="form-label">Login ID</label><input class="form-input" id="tm-user" placeholder="e.g. priya.hr" autocapitalize="off" autocorrect="off" autocomplete="off"></div>
+          <div class="form-group"><label class="form-label" id="tm-pass-lbl">Password (min 6)</label><input type="text" class="form-input" id="tm-pass" autocomplete="off" autocapitalize="off"></div>
+        </div>
+        <div class="form-group"><label class="form-label">Job</label>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+            <button class="btn btn-ghost btn-xs" onclick="teamPreset('HR')">HR</button>
+            <button class="btn btn-ghost btn-xs" onclick="teamPreset('Accountant')">Accountant</button>
+            <button class="btn btn-ghost btn-xs" onclick="teamPreset('Manager')">Manager</button>
+          </div>
+          <input class="form-input" id="tm-role" placeholder="HR, Accountant, Manager…" maxlength="30"></div>
+        <div class="form-group"><label class="form-label">Can do (viewing attendance and reports is always allowed)</label><div id="tm-perms"></div></div>
+        <label id="tm-active-row" style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:14px;"><input type="checkbox" id="tm-active" checked> Login switched on</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary btn-sm" style="width:auto;" onclick="teamSaveForm()">Save</button>
+          <button class="btn btn-ghost btn-sm" style="width:auto;" onclick="teamCancel()">Cancel</button>
+          <button class="btn btn-ghost btn-sm" id="tm-del" style="width:auto;color:var(--red);" onclick="teamDeleteForm()">🗑️ Delete login</button>
+        </div>
+      </div>
+        </div>
+      </details>
     </div><!-- /page owner-settings -->
   </div><!-- /owner-panel-wrap -->
   <div id="desk" hidden></div>
 </div><!-- /screen-owner -->
 <div id="dk-scrim"><div id="dk-modal" role="dialog" aria-modal="true"></div></div>
 <button id="dk-back" hidden onclick="deskClassic(false)">🖥 Computer layout</button>
-
-<!-- ══════════════════════════════════
-     KIOSK LOGIN
-══════════════════════════════════ -->
-<div class="screen" id="screen-kiosk-login">
-  <div class="top-bar">
-    <div><div class="tb-title">AttendPro</div><div class="tb-sub">Kiosk Login</div></div>
-    <button class="btn btn-ghost btn-sm" onclick="showScreen('screen-landing')">← Back</button>
-  </div>
-  <div style="padding:24px 20px;max-width:400px;margin:0 auto;">
-    <div style="text-align:center;margin-bottom:24px;">
-      <div style="font-size:48px;margin-bottom:8px;">🖥️</div>
-      <div style="font-size:20px;font-weight:800;font-family:var(--fh);">Kiosk Mode</div>
-      <div style="font-size:13px;color:var(--muted);margin-top:6px;">For shared devices at the shop counter</div>
-    </div>
-    <div class="card">
-      <div class="form-group"><label class="form-label">Company Code</label>
-        <input class="form-input" id="kiosk-login-code" placeholder="e.g. SRSHOES" autocapitalize="characters" autocorrect="off" style="font-family:var(--fh);font-weight:700;letter-spacing:2px;font-size:18px;text-transform:uppercase;"></div>
-      <div class="form-group"><label class="form-label">Kiosk PIN</label>
-        <input type="password" class="form-input" id="kiosk-login-pin" placeholder="Set by owner" inputmode="numeric" maxlength="6"></div>
-      <button class="btn btn-primary" onclick="kioskLogin()" style="font-size:15px;">Enter Kiosk →</button>
-    </div>
-  </div>
-</div>
 
 <!-- ══════════════════════════════════
      KIOSK SCREEN
@@ -7397,7 +7359,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.36.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.37.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7405,11 +7367,22 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.37.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.37.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔐</span><span>One sign-in for everyone: Login ID + password. The app knows if it's the owner, HR, an accountant, a manager, staff (username + PIN) or the shop kiosk (company code + kiosk PIN)</span></div>
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">👥</span><span>Team logins: give HR, an accountant or a manager their own login in Settings → Team Logins, and tick what each one can do</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.36.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.36.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🔗</span><span>Linked businesses: link your shops once in Settings → Security, then switch between them with ⇄ Switch business at the top — no second password, on any device</span></div>
