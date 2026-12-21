@@ -389,3 +389,16 @@ test('team logins: owner adds HR / accountant with tick boxes; they sign in with
   assert.equal(await db.get(`businesses/T1/team/${hr.body.id}`), null);
   assert.equal(await db.get(`businesses/T1/team_secrets/${hr.body.id}`), null);
 });
+
+test('one login: Login ID "superadmin" + the super admin password opens super admin; the ID is reserved', async () => {
+  const sa = await post('/auth/login', { id: 'SuperAdmin', password: 'super-pass' });
+  assert.equal(sa.status, 200, JSON.stringify(sa.body));
+  assert.equal(sa.body.role, 'superadmin');
+  assert.deepEqual(jwt(sa.body.token)[1].claims, { role: 'superadmin' });
+  assert.equal((await readSession(env, sa.body.session)).role, 'superadmin');
+  assert.equal((await post('/auth/login', { id: 'superadmin', password: 'nope' })).status, 401);
+  // nobody else can take the ID
+  assert.equal((await post('/auth/register', { name: 'X', username: 'superadmin', password: 'pw1234', companyCode: 'SAX01' })).status, 409);
+  const own = (await post('/auth/login', { id: 'towner', password: 'towner-pw' })).body.session;
+  assert.equal((await post('/auth/team-save', { name: 'X', username: 'superadmin', password: 'abcdef' }, own)).status, 409);
+});

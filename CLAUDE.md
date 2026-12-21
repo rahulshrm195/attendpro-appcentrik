@@ -54,6 +54,9 @@
   (username + 4-digit PIN) or kiosk (company code + kiosk PIN). Same login in two places → 409
   `choose` with `choices` and the form shows "which one?" buttons (`signIn(bizId, as)`).
   `openSignedIn()` opens the right screen. The old /auth/owner|staff|kiosk stay for older app versions.
+  Super admin (v1.39.0): Login ID `superadmin` (reserved: no owner or team login may use it) + the super
+  admin password on the same form → `openSuperAdmin()`; `?superadmin` still works. A reload in the same
+  browser session goes back to the dashboard (`sa_auth` in sessionStorage); Logout → sign-in screen.
 - Team logins (v1.37.0): HR, accountant, manager… made by the owner in Settings → Team Logins
   (`renderTeam`, `teamEdit`, `/auth/team-save`, `/auth/team-delete`). Stored at
   `businesses/{biz}/team/{tid} {name, username, role, perms, active}`, password hash at
