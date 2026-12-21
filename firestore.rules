@@ -1,0 +1,137 @@
+rules_version = '2';
+// AttendPro database rules (security step 4).
+// Every login comes from the AttendPro API (worker/src/auth.js) as a Firebase custom token with
+// claims: role = owner | team | staff | kiosk | superadmin, biz = the shop, sid = staff id, tid = team id.
+// The API and its cron use a service account, which these rules don't apply to.
+// Publish: Firebase console → Firestore Database → Rules → paste this file → Publish.
+// Roll back: the same page → the ruleset history → the previous version → Publish.
+// Tests: worker/test/rules.test.mjs (cd worker && npm test).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function tok() { return request.auth.token; }
+    function role() { return tok().get('role', ''); }
+    function inBiz(biz) { return signedIn() && tok().get('biz', '') == biz; }
+    function isOwner(biz) { return inBiz(biz) && role() == 'owner'; }
+    function isStaff(biz) { return inBiz(biz) && role() == 'staff'; }
+    function isKiosk(biz) { return inBiz(biz) && role() == 'kiosk'; }
+    function isSuper() { return signedIn() && role() == 'superadmin'; }
+    function sid() { return tok().get('sid', ''); }
+
+    // Team logins (HR, accountant, manager…): what they may do is read from their team document
+    // each time, so a change or a switch-off by the owner applies at once.
+    function teamPath(biz) { return /databases/$(database)/documents/businesses/$(biz)/team/$(tok().get('tid', '-')); }
+    function teamActive(biz) {
+      return inBiz(biz) && role() == 'team' && exists(teamPath(biz)) && get(teamPath(biz)).data.get('active', true) != false;
+    }
+    function can(biz, perm) { return isOwner(biz) || (teamActive(biz) && perm in get(teamPath(biz)).data.get('perms', [])); }
+
+    // A staff phone may only write while that staff member is switched on
+    function staffActive(biz) {
+      return get(/databases/$(database)/documents/businesses/$(biz)/staff/$(sid())).data.get('active', false) == true;
+    }
+    function ownRecId(rid) { return rid.matches(sid() + '_[0-9]{4}-[0-9]{2}-[0-9]{2}'); }
+
+    // ── The shop document (created by the API) ──
+    match /businesses/{biz} {
+      allow read: if inBiz(biz) || isSuper();
+      // The owner edits name / location…; never who owns it, its company code, the archive flag or secrets
+      allow update: if isOwner(biz)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['archived', 'ownerUser', 'companyCode', 'ownerPass', 'kioskPin']);
+      // Super admin: archive / restore only
+      allow update: if isSuper() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['archived']);
+    }
+
+    // ── Everything inside a shop ──
+    match /businesses/{biz}/{col}/{docId} {
+      // The owner: all of it, except the API-only vaults (passwords, PINs, links) and team logins (API writes them)
+      allow read, write: if isOwner(biz) && !(col in ['private', 'staff_secrets', 'team_secrets', 'team']);
+      // Team logins read the shop like the owner, except bank details, bot logins, push subscriptions and the vaults
+      allow read: if teamActive(biz)
+        && !(col in ['private', 'staff_secrets', 'team_secrets', 'team', 'staff_bank', 'bots', 'push_subs']);
+      // Every signed-in phone, kiosk and computer notes itself (super admin → devices)
+      allow create, update: if inBiz(biz) && col == 'devices';
+      allow read: if isSuper() && col in ['staff', 'attendance', 'advance_ledger', 'devices'];
+    }
+
+    match /businesses/{biz}/settings/{docId} {
+      allow read: if inBiz(biz);
+    }
+
+    match /businesses/{biz}/staff/{staffId} {
+      allow get: if isStaff(biz) && sid() == staffId;
+      allow read: if isKiosk(biz);
+      allow create, update: if can(biz, 'staff');
+    }
+
+    match /businesses/{biz}/staff_bank/{staffId} {
+      allow read, write: if can(biz, 'bank');
+    }
+
+    match /businesses/{biz}/team/{tid} {
+      allow read: if isOwner(biz) || (inBiz(biz) && role() == 'team' && tok().get('tid', '') == tid);
+    }
+
+    match /businesses/{biz}/attendance/{rid} {
+      allow write: if can(biz, 'punches');
+      // The shop kiosk punches for any staff member of its shop
+      allow read: if isKiosk(biz);
+      allow create, update: if isKiosk(biz)
+        && request.resource.data.staffId is string && rid.matches(request.resource.data.staffId + '_.*');
+      // A staff phone: its own records only
+      allow get: if isStaff(biz) && ownRecId(rid);
+      allow list: if isStaff(biz) && resource.data.staffId == sid();
+      allow create, update: if isStaff(biz) && ownRecId(rid) && request.resource.data.staffId == sid() && staffActive(biz);
+    }
+
+    match /businesses/{biz}/days/{dayId} {
+      allow read: if inBiz(biz);
+      allow write: if can(biz, 'punches') || can(biz, 'leave');
+    }
+
+    match /businesses/{biz}/requests/{reqId} {
+      allow read: if isKiosk(biz);
+      allow list: if isStaff(biz) && resource.data.staffId == sid();
+      allow create: if isStaff(biz) && request.resource.data.staffId == sid()
+        && request.resource.data.status == 'pending' && staffActive(biz);
+      // The kiosk's leave form (a retry overwrites its own pending request)
+      allow create, update: if isKiosk(biz) && request.resource.data.status == 'pending'
+        && (resource == null || resource.data.status == 'pending');
+      // Approve / reject: leave with the leave tick, advances with the advances tick
+      allow update: if (resource.data.get('type', '') == 'advance' && can(biz, 'advances'))
+        || (resource.data.get('type', '') != 'advance' && can(biz, 'leave'));
+    }
+
+    match /businesses/{biz}/salary_config/{staffId} {
+      allow get: if isStaff(biz) && sid() == staffId;
+      allow write: if can(biz, 'salary');
+    }
+
+    match /businesses/{biz}/advances/{docId} {
+      allow write: if can(biz, 'advances') || can(biz, 'payroll');
+    }
+    match /businesses/{biz}/advance_ledger/{staffId} {
+      allow write: if can(biz, 'advances') || can(biz, 'payroll');
+    }
+    match /businesses/{biz}/advance_ledger_log/{docId} {
+      allow write: if can(biz, 'advances') || can(biz, 'payroll');
+    }
+    match /businesses/{biz}/payments/{docId} {
+      allow write: if can(biz, 'payroll');
+    }
+    match /businesses/{biz}/payment_history/{docId} {
+      allow write: if can(biz, 'payroll');
+    }
+    match /businesses/{biz}/payroll_drafts/{docId} {
+      allow write: if can(biz, 'payroll');
+    }
+
+    // ── Top level ──
+    // The push public key (the API makes it)
+    match /push_config/{docId} {
+      allow read: if signedIn();
+    }
+    // Everything else — meta, meta_private, auth_limits, … — only the API (no match = refused)
+  }
+}

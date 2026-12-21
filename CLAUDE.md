@@ -27,6 +27,8 @@
   `sw.js` precaches it (the app can't start offline without it).
   - Classic render functions call `deskPing()` so the desk refreshes.
 - `sw.js` — service worker (network-first cache).
+- `firestore.rules` — the database rules (security step 4); not deployed by any push: the owner
+  publishes them in the Firebase console. Tests: `worker/test/rules.test.mjs`.
 - `worker/` — Cloudflare Worker API, live at
   https://attendpro-api.rahulshrm195.workers.dev (deployed 2026-10-10;
   every push to `main` redeploys it via Cloudflare's GitHub integration). Its cron (every 5 min) sends the
@@ -108,14 +110,18 @@
      The app changes them via `/auth/set-password`, `/auth/set-kiosk-pin`, `/auth/set-staff-pin`;
      new shops via `/auth/register`; `scrubSavedSecrets()` clears old phone caches.
      Until step 4 the hashes are still readable (4-digit PINs crackable) — step 4 closes that.
-  4. Lock the rules by `request.auth.token.biz` / `role` / `sid`; test with the emulator;
-     the Oct 10 2026 ruleset stays in the console history for a one-click rollback.
-     Wait until super admin shows every shop's devices signed in since the update. Rules: private/
-     secrets, staff_secrets, auth_limits, meta_private closed to phones; staff_bank owner-only.
-     Team logins (v1.37.0): role 'team' may write only what its ticks allow — read
-     `get(businesses/$(biz)/team/$(request.auth.token.tid)).data` (active, perms); staff_bank needs
-     'bank'; team, team_secrets and private/links closed to team logins (owner reads team).
-     Until then the team limits are kept by the app only.
+  4. Rules written and tested (v1.42.0, 2026-12-22): `firestore.rules` at the repo root — owner: own shop
+     except private/, staff_secrets, team_secrets (team read-only, API writes it); team: reads the shop
+     except staff_bank/bots/push_subs/other team docs, writes per tick (`can()` reads the team doc);
+     staff: own staff doc, own attendance (`{sid}_{date}`) and requests, settings/days, own salary_config,
+     writes only while switched on; kiosk: staff list, punches for its staff, pending leave requests;
+     super admin: shop list, archive flag, staff/attendance/advance_ledger/devices lists; signed out:
+     nothing; top level: only push_config readable. Tests: `worker/test/rules.test.mjs` (loads the rules
+     into its own emulator project `demo-rules`). The app was changed for them: staff phones load only
+     their own staff record (`fetchStaffList`). PUBLISHED BY THE OWNER in the Firebase console
+     (Firestore → Rules → paste → Publish) — check the console before assuming they are live; rollback =
+     the Oct 10 2026 version in the rules history. Changing what the app reads or writes? Update
+     `firestore.rules` and its test in the same change, and tell the owner to publish the new rules.
 - Easier AM/PM reading in time lists (e.g. "9:13 pm" vs "9:13 am").
 - Optional: advances report per staff per month.
 - SR Shoes sent a second email about an issue — owner will forward it.
