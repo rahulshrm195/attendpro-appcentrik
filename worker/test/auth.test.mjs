@@ -402,3 +402,25 @@ test('one login: Login ID "superadmin" + the super admin password opens super ad
   const own = (await post('/auth/login', { id: 'towner', password: 'towner-pw' })).body.session;
   assert.equal((await post('/auth/team-save', { name: 'X', username: 'superadmin', password: 'abcdef' }, own)).status, 409);
 });
+
+test('super admin changes its own password; a new one put in the console replaces it and ends a lock', async () => {
+  const sa = (await post('/auth/login', { id: 'superadmin', password: 'super-pass' })).body.session;
+  const own = (await post('/auth/login', { id: 'towner', password: 'towner-pw' })).body.session;
+  assert.equal((await post('/auth/sa-set-password', { password: 'brand-new-sa' })).status, 401);
+  assert.equal((await post('/auth/sa-set-password', { password: 'brand-new-sa' }, own)).status, 401);
+  assert.equal((await post('/auth/sa-set-password', { password: 'short' }, sa)).status, 400);
+  assert.equal((await post('/auth/sa-set-password', { password: 'brand-new-sa' }, sa)).status, 200);
+  assert.match((await db.get('meta_private/superadmin')).data.password, /^pbkdf2\$/);
+  assert.equal((await post('/auth/login', { id: 'superadmin', password: 'super-pass' })).status, 401);
+  assert.equal((await post('/auth/login', { id: 'superadmin', password: 'brand-new-sa' })).status, 200);
+  // forgotten + locked out: a new password typed into meta/superadmin_config in the Firebase console
+  for (let i = 0; i < 10; i++) await post('/auth/login', { id: 'superadmin', password: 'guess' + i });
+  assert.equal((await post('/auth/login', { id: 'superadmin', password: 'brand-new-sa' })).status, 429);
+  await db.commit([{ set: 'meta/superadmin_config', data: { password: 'console-pass-1' }, merge: true }]);
+  await migrateSecrets(db);
+  assert.equal((await db.get('meta/superadmin_config')).data.password, undefined);
+  assert.equal((await post('/auth/login', { id: 'superadmin', password: 'console-pass-1' })).status, 200);
+  assert.equal((await post('/auth/login', { id: 'superadmin', password: 'brand-new-sa' })).status, 401);
+  // put the shared test password back for any test after this one
+  await db.commit([{ set: 'meta_private/superadmin', data: { password: await hashSecret('super-pass') }, merge: true }]);
+});

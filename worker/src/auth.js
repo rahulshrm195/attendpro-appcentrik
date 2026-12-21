@@ -23,6 +23,9 @@
 //   POST /auth/set-kiosk-pin {pin}                 (owner session) → set the kiosk PIN
 //   POST /auth/set-staff-pin {staffId, pin}        (owner session) → set a staff member's PIN
 //   POST /auth/sa-owner-password {bizId, password} (super admin session) → reset a shop's owner password
+//   POST /auth/sa-set-password {password}           (super admin session) → new super admin password (min 8)
+//   Forgot it? In the Firebase console put the new one in meta/superadmin_config {password}: the cron's
+//   migrateSecrets() hashes it within 5 minutes, deletes the plain text and ends any wrong-try lock.
 // Linked shops (one owner, several businesses, e.g. Amar Furniture + SR Shoes): linked once with the
 // other shop's owner login, then any sign-in to one of them can switch to the others without a password.
 // Stored only where the API reads it: businesses/{biz}/private/links {bizIds: [the other linked shops]}.
@@ -106,6 +109,7 @@ const ROUTES = {
   '/auth/set-kiosk-pin': setKioskPin,
   '/auth/set-staff-pin': setStaffPin,
   '/auth/sa-owner-password': saOwnerPassword,
+  '/auth/sa-set-password': saSetPassword,
   '/auth/link': linkShop,
   '/auth/unlink': unlinkShop,
   '/auth/linked': linkedList,
@@ -325,6 +329,23 @@ async function saOwnerPassword(ctx) {
   return { ok: true, username: b.data.ownerUser || '' };
 }
 
+// Super admin, signed in: a new super admin password (the old one isn't asked)
+async function saSetPassword(ctx) {
+  await sessionFrom(ctx, ['superadmin']);
+  const password = str(ctx.body.password, 'password', false);
+  if (password.length < 8) throw new AuthError(400, 'bad_request', 'Super admin password must be at least 8 characters');
+  await ctx.db.commit([
+    { set: 'meta_private/superadmin', data: { password: await hashSecret(password) }, merge: true },
+    { set: 'meta/superadmin_config', data: {}, remove: ['password'] },
+  ]);
+  await clearSuperadminLocks(ctx);
+  return { ok: true };
+}
+async function clearSuperadminLocks(ctx) {
+  await clearLimit(ctx, 'superadmin');
+  await clearLimit(ctx, 'login:' + SUPERADMIN_ID);
+}
+
 async function saveOwnerPassword(ctx, b, password) {
   if (password.length < 4) throw new AuthError(400, 'bad_request', 'Password must be at least 4 characters');
   await ctx.db.commit([
@@ -514,6 +535,7 @@ export async function migrateSecrets(db) {
       { set: 'meta_private/superadmin', data: { password: await hashSecret(sa.data.password) }, merge: true },
       { set: 'meta/superadmin_config', data: {}, remove: ['password'] },
     ]);
+    await clearSuperadminLocks({ db }); // a new password set in the console ends a wrong-try lock
     report.superadmin++;
   }
   for (const b of await db.list('businesses')) {
