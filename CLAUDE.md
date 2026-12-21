@@ -61,6 +61,10 @@
   Super admin (v1.39.0): Login ID `superadmin` (reserved: no owner or team login may use it) + the super
   admin password on the same form → `openSuperAdmin()`; `?superadmin` still works. A reload in the same
   browser session goes back to the dashboard (`sa_auth` in sessionStorage); Logout → sign-in screen.
+  Super admin password (v1.41.0): changed in the dashboard ("🔑 Change super admin password",
+  `/auth/sa-set-password`, min 8, no old one). Forgotten: put the new one in the Firebase console at
+  `meta/superadmin_config {password}`; the cron's `migrateSecrets` hashes it within 5 minutes, deletes the
+  plain text and clears the wrong-try locks. A failed `superadmin` sign-in shows these steps.
 - Team logins (v1.37.0): HR, accountant, manager… made by the owner in Settings → Team Logins
   (`renderTeam`, `teamEdit`, `/auth/team-save`, `/auth/team-delete`). Stored at
   `businesses/{biz}/team/{tid} {name, username, role, perms, active}`, password hash at

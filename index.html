@@ -134,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.40.0';
+const APP_VERSION = 'v1.41.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -615,7 +615,9 @@ window.signIn=async function(bizId,as){
   try{d=await apiLogin('login',bizId?{id,password:pw,bizId,as}:{id,password:pw});}
   catch(e){
     setLoading(false);
+    document.getElementById('signin-choose').innerHTML='';
     if(e.data&&e.data.choices)return showSignInChoices(e.data.choices);
+    if(id.toLowerCase()==='superadmin'&&e.status===401)document.getElementById('signin-choose').innerHTML='<details class="forgot-pw"><summary>Forgot the super admin password?</summary>       <div>Set a new one in the Firebase console: <b>Firestore Database → meta → superadmin_config</b> (create it if missing) → add a field <b>password</b> (string) with the new password → Save. Within 5 minutes AttendPro scrambles it, deletes the readable copy and ends any “too many tries” lock — the field disappears when it\'s done. Then sign in with the new one.</div></details>';
     return toast(e.message||'Login ID or password incorrect',true);
   }
   document.getElementById('signin-pass').value='';
@@ -3851,6 +3853,19 @@ window.saLogin=async function(){
     openSuperAdmin();
   }catch(e){setLoading(false);toast('Error: '+e.message,true);}
 };
+window.saChangePass=async function(){
+  var a=document.getElementById('sa-new-pass').value,b=document.getElementById('sa-new-pass2').value;
+  if(a.length<8)return toast('At least 8 characters',true);
+  if(a!==b)return toast('The two passwords don\'t match',true);
+  setLoading(true,'Saving…');
+  try{
+    await authPost('sa-set-password',{password:a},true);
+    setLoading(false);
+    document.getElementById('sa-new-pass').value='';document.getElementById('sa-new-pass2').value='';
+    document.getElementById('sa-pass-card').open=false;
+    toast('✓ Super admin password changed — use it next time');
+  }catch(e){setLoading(false);toast(e.status===401?'Please log out and sign in again':(e.message||'Could not save'),true);}
+};
 // The dashboard, after signing in here, on the normal sign-in form (Login ID "superadmin"),
 // or on a reload in the same browser session (sa_auth: closing the browser asks again)
 function openSuperAdmin(){
@@ -6425,7 +6440,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div class="lp-name">AttendPro</div>
     <div class="lp-tag">Attendance, payroll, leave and advances for your shops.<br>One sign-in for the owner, HR, accountant, staff and the shop kiosk.</div>
-    <span class="lp-ver">v1.40.0</span>
+    <span class="lp-ver">v1.41.0</span>
   </div>
   <div class="lp-form">
     <div class="card">
@@ -7171,6 +7186,8 @@ body.dk-body .sheet{border-radius:20px}
           <input type="password" class="form-input" id="sa-pass" placeholder="Enter super admin password" onkeydown="if(event.key==='Enter')saLogin()">
         </div>
         <button class="btn btn-primary" onclick="saLogin()">Access Dashboard →</button>
+        <details class="forgot-pw"><summary>Forgot the super admin password?</summary>
+      <div>Set a new one in the Firebase console: <b>Firestore Database → meta → superadmin_config</b> (create it if missing) → add a field <b>password</b> (string) with the new password → Save. Within 5 minutes AttendPro scrambles it, deletes the readable copy and ends any “too many tries” lock — the field disappears when it's done. Then sign in with the new one.</div></details>
       </div>
     </div>
     <!-- Dashboard -->
@@ -7182,6 +7199,15 @@ body.dk-body .sheet{border-radius:20px}
         </div>
         <button class="btn btn-ghost btn-sm" onclick="saLogout()">Logout</button>
       </div>
+      <details class="card" id="sa-pass-card" style="margin-bottom:16px;">
+        <summary class="card-title" style="cursor:pointer;margin-bottom:0;">🔑 Change super admin password <span style="text-transform:none;letter-spacing:0;font-weight:400;">· tap to open</span></summary>
+        <div style="margin-top:14px;max-width:420px;">
+          <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">You're signed in, so the old password isn't needed. At least 8 characters. Your sign-in here stays open.</p>
+          <div class="form-group"><label class="form-label">New password</label><input type="password" class="form-input" id="sa-new-pass" autocomplete="new-password"></div>
+          <div class="form-group"><label class="form-label">New password again</label><input type="password" class="form-input" id="sa-new-pass2" autocomplete="new-password" onkeydown="if(event.key==='Enter')saChangePass()"></div>
+          <button class="btn btn-secondary btn-sm" style="width:auto;" onclick="saChangePass()">Set New Password</button>
+        </div>
+      </details>
       <!-- Stats row -->
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:16px;" id="sa-stats-row">
         <div class="stat-box"><div class="stat-num" id="sa-total-biz" style="color:var(--accent);">—</div><div class="stat-lbl">Businesses</div></div>
@@ -7444,7 +7470,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.40.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.41.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7452,11 +7478,21 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.41.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.41.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>AppCentrik's admin page can change its own password</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.40.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.40.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🖥️</span><span>Settings on a computer: a menu of sections on the left and the chosen section on the right, with its cards side by side — nothing jumps down when you open a section</span></div>
