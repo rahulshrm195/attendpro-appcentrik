@@ -41,6 +41,14 @@
   `businesses/{biz}/bots/{hash}`) still work. Both reach only their own business, can't add
   staff or run notifications; edits carry `lastApiEdit.by: "bot:<name>"`. Made in
   Settings → AI Assistant Access (`renderBots`, `createBotLogin`, `toggleBotKey`, `deleteBotKey`).
+- Linked businesses (v1.36.0): one owner, several shops (Amar Furniture + SR Shoes). Linked once in
+  Settings → Security with the other shop's owner login (`/auth/link`); the links live only at
+  `businesses/{biz}/private/links {bizIds}` (every shop in a group lists the others). Owner logins and
+  `/auth/switch` answer `linked`; the app keeps it in `ap_linked` and shows "⇄ Switch business" (classic
+  top bar `owner-switch-btn`, desk `dk-switch`). Switching = `/auth/switch` with the current owner session →
+  new sign-in for the other shop → page reload (`switchBiz`), so no state from the old shop is kept.
+  Owner password: a signed-in owner sets a new one without the old (`/auth/set-password {password}`);
+  super admin can reset any shop's owner password (`/auth/sa-owner-password`, "🔑 Reset password").
 - `mcp/` — AttendPro MCP server for Hermes (v1.33.0), like the orders and LathePro ones:
   Node 20+, `@modelcontextprotocol/sdk`, `zod`; `server.js` (tools: today, list_staff,
   attendance, day_record, fix_punch, remove_session, autofix_double_taps, payroll,

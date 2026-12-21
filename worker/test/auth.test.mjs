@@ -187,8 +187,10 @@ test('owner changes password, kiosk PIN and a staff PIN through the API', async 
     { set: 'businesses/C1/staff/T1', data: { name: 'Tara', username: 'tara', pin: '2222', active: true } },
   ]);
   const own = (await post('/auth/owner', { username: 'chowner', password: 'old-pw' })).body.session;
-  assert.equal((await post('/auth/set-password', { current: 'nope', password: 'new-pw' }, own)).status, 401);
-  assert.equal((await post('/auth/set-password', { current: 'old-pw', password: 'new-pw' }, own)).status, 200);
+  // signed in, so the old password isn't needed (an owner who forgot it can set a new one)
+  assert.equal((await post('/auth/set-password', { password: 'new' }, own)).status, 400);
+  assert.equal((await post('/auth/set-password', { password: 'new-pw' })).status, 401);
+  assert.equal((await post('/auth/set-password', { password: 'new-pw' }, own)).status, 200);
   assert.equal((await db.get('businesses/C1')).data.ownerPass, undefined);
   assert.equal((await post('/auth/owner', { username: 'chowner', password: 'old-pw' })).status, 401);
   assert.equal((await post('/auth/owner', { username: 'chowner', password: 'new-pw' })).status, 200);
@@ -221,4 +223,77 @@ test('register: a new shop with a hashed owner password, signed in; codes and us
   assert.equal((await post('/auth/register', { name: 'X', username: 'other', password: 'pw1234', companyCode: 'NEW01' })).status, 409);
   assert.equal((await post('/auth/register', { name: 'X', username: 'newowner', password: 'pw1234', companyCode: 'NEW02' })).status, 409);
   assert.equal((await post('/auth/register', { name: 'X', username: 'u2', password: 'pw', companyCode: 'NEW03' })).status, 400);
+});
+
+test('linked shops: link once with the other owner login, then switch both ways without a password', async () => {
+  await db.commit([
+    { set: 'businesses/L1', data: { name: 'Amar Furniture', companyCode: 'LAMAR', ownerUser: 'lamar' } },
+    { set: 'businesses/L1/private/secrets', data: { ownerPass: await hashSecret('amar-pw') } },
+    { set: 'businesses/L2', data: { name: 'SR Shoes', location: 'Bhiwandi', companyCode: 'LSRS', ownerUser: 'lsrs' } },
+    { set: 'businesses/L2/private/secrets', data: { ownerPass: await hashSecret('srs-pw') } },
+    { set: 'businesses/L3', data: { name: 'Third', companyCode: 'LTHIRD', ownerUser: 'lthird' } },
+    { set: 'businesses/L3/private/secrets', data: { ownerPass: await hashSecret('third-pw') } },
+  ]);
+  const a = (await post('/auth/owner', { username: 'lamar', password: 'amar-pw' })).body;
+  assert.deepEqual(a.linked, []);
+  // not linked yet: no switching
+  assert.equal((await post('/auth/switch', { bizId: 'L2' }, a.session)).status, 403);
+  // wrong password, own shop, no session: refused
+  assert.equal((await post('/auth/link', { username: 'lsrs', password: 'nope' }, a.session)).status, 401);
+  assert.equal((await post('/auth/link', { username: 'lamar', password: 'amar-pw' }, a.session)).status, 400);
+  assert.equal((await post('/auth/link', { username: 'lsrs', password: 'srs-pw' })).status, 401);
+  const l = await post('/auth/link', { username: 'lsrs', password: 'srs-pw' }, a.session);
+  assert.equal(l.status, 200, JSON.stringify(l.body));
+  assert.deepEqual(l.body.linked, [{ id: 'L2', name: 'SR Shoes', location: 'Bhiwandi' }]);
+  // the links live where no phone reads them, never in the shop's own document
+  assert.deepEqual((await db.get('businesses/L2/private/links')).data.bizIds, ['L1']);
+  assert.equal((await post('/auth/company', { companyCode: 'LSRS' })).body.business.bizIds, undefined);
+  // a new device: one sign-in to SR Shoes lists Amar Furniture
+  const b = (await post('/auth/owner', { username: 'lsrs', password: 'srs-pw' })).body;
+  assert.deepEqual(b.linked.map((x) => x.id), ['L1']);
+  // switch: a new owner sign-in for the other shop
+  const sw = await post('/auth/switch', { bizId: 'L1' }, b.session);
+  assert.equal(sw.status, 200);
+  assert.equal(sw.body.role, 'owner');
+  assert.equal(sw.body.business.name, 'Amar Furniture');
+  assert.equal(jwt(sw.body.token)[1].claims.biz, 'L1');
+  assert.equal((await readSession(env, sw.body.session)).biz, 'L1');
+  assert.deepEqual(sw.body.linked.map((x) => x.id), ['L2']);
+  // only owners switch; an unlinked shop can't be reached
+  assert.equal((await post('/auth/switch', { bizId: 'L3' }, sw.body.session)).status, 403);
+  const k = (await post('/auth/kiosk', { companyCode: 'SRSHOES01', pin: '4321' })).body;
+  assert.equal((await post('/auth/switch', { bizId: 'L1' }, k.session)).status, 401);
+  // a third shop joins the group: everyone lists everyone
+  assert.equal((await post('/auth/link', { username: 'lthird', password: 'third-pw' }, b.session)).status, 200);
+  assert.deepEqual((await post('/auth/linked', {}, a.session)).body.linked.map((x) => x.id).sort(), ['L2', 'L3']);
+  // archived shops aren't offered or reachable
+  await db.commit([{ set: 'businesses/L3', data: { archived: true }, merge: true }]);
+  assert.deepEqual((await post('/auth/linked', {}, a.session)).body.linked.map((x) => x.id), ['L2']);
+  assert.equal((await post('/auth/switch', { bizId: 'L3' }, a.session)).status, 403);
+  // unlink: gone both ways
+  assert.equal((await post('/auth/unlink', { bizId: 'L1' }, a.session)).status, 404);
+  const u = await post('/auth/unlink', { bizId: 'L2' }, a.session);
+  assert.equal(u.status, 200);
+  assert.deepEqual((await post('/auth/linked', {}, b.session)).body.linked, []);
+  assert.equal((await post('/auth/switch', { bizId: 'L1' }, b.session)).status, 403);
+  assert.deepEqual((await post('/auth/linked', {}, a.session)).body.linked, []);
+});
+
+test('super admin resets an owner password; the wrong-try lock ends with it', async () => {
+  await db.commit([
+    { set: 'businesses/R1', data: { name: 'Forgot', companyCode: 'FORGOT1', ownerUser: 'forgetful' } },
+    { set: 'businesses/R1/private/secrets', data: { ownerPass: await hashSecret('lost-pw') } },
+  ]);
+  for (let i = 0; i < 10; i++) await post('/auth/owner', { username: 'forgetful', password: 'guess' + i });
+  assert.equal((await post('/auth/owner', { username: 'forgetful', password: 'lost-pw' })).status, 429);
+  const own = (await post('/auth/owner', { username: 'rahul', password: 'shop@123' })).body.session;
+  assert.equal((await post('/auth/sa-owner-password', { bizId: 'R1', password: 'fresh-pw' }, own)).status, 401);
+  const sa = (await post('/auth/superadmin', { password: 'super-pass' })).body.session;
+  assert.equal((await post('/auth/sa-owner-password', { bizId: 'R1', password: 'x' }, sa)).status, 400);
+  assert.equal((await post('/auth/sa-owner-password', { bizId: 'NOPE', password: 'fresh-pw' }, sa)).status, 404);
+  const r = await post('/auth/sa-owner-password', { bizId: 'R1', password: 'fresh-pw' }, sa);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.username, 'forgetful');
+  assert.equal((await post('/auth/owner', { username: 'forgetful', password: 'lost-pw' })).status, 401);
+  assert.equal((await post('/auth/owner', { username: 'forgetful', password: 'fresh-pw' })).status, 200);
 });
