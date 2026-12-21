@@ -134,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.38.1';
+const APP_VERSION = 'v1.39.0';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -391,6 +391,8 @@ async function boot(){
   scrubSavedSecrets();
   await authReady; // who is signed in on this device (works offline too)
 
+  // ── Super Admin: still signed in during this browser session → the dashboard ──
+  if(signedInAs('superadmin')&&sessionStorage.getItem('sa_auth')==='1'){openSuperAdmin();return;}
   // ── Super Admin route check ──
   if(window.location.search==='?superadmin'){
     showScreen('screen-superadmin');
@@ -629,6 +631,7 @@ function showSignInChoices(list){
 // After a sign-in: the screen for whoever it is
 async function openSignedIn(d){
   if(d.role==='kiosk')return kioskSignedIn(d);
+  if(d.role==='superadmin'){setLoading(false);return openSuperAdmin();}
   await loadSignedInBiz(d.business.id);
   setLoading(false);
   if(d.role==='staff'){
@@ -3844,20 +3847,26 @@ window.saLogin=async function(){
     // Checked by the API (security update)
     try{await apiLogin('superadmin',{password:pass});}
     catch(e){setLoading(false);document.getElementById('sa-pass').value='';return toast(e.message||'Wrong password',true);}
-    // Access granted
-    sessionStorage.setItem('sa_auth','1');
-    document.getElementById('sa-login-wrap').style.display='none';
-    document.getElementById('sa-dashboard-wrap').style.display='block';
     setLoading(false);
-    saLoadDashboard();
+    openSuperAdmin();
   }catch(e){setLoading(false);toast('Error: '+e.message,true);}
 };
+// The dashboard, after signing in here, on the normal sign-in form (Login ID "superadmin"),
+// or on a reload in the same browser session (sa_auth: closing the browser asks again)
+function openSuperAdmin(){
+  sessionStorage.setItem('sa_auth','1');
+  showScreen('screen-superadmin');
+  document.getElementById('sa-login-wrap').style.display='none';
+  document.getElementById('sa-dashboard-wrap').style.display='block';
+  saLoadDashboard();
+}
 
 window.saLogout=function(){
   sessionStorage.removeItem('sa_auth');appSignOut();
   document.getElementById('sa-login-wrap').style.display='block';
   document.getElementById('sa-dashboard-wrap').style.display='none';
   document.getElementById('sa-pass').value='';
+  if(location.search!=='?superadmin')showScreen('screen-landing');
 };
 
 window.saArchiveBiz=async function(bizId,bizName){
@@ -6381,7 +6390,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div class="lp-name">AttendPro</div>
     <div class="lp-tag">Attendance, payroll, leave and advances for your shops.<br>One sign-in for the owner, HR, accountant, staff and the shop kiosk.</div>
-    <span class="lp-ver">v1.38.1</span>
+    <span class="lp-ver">v1.39.0</span>
   </div>
   <div class="lp-form">
     <div class="card">
@@ -7400,7 +7409,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.38.1</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.39.0</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7408,11 +7417,21 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.39.0 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.39.0</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">+</span><span>AppCentrik support signs in to its admin page on the normal sign-in screen too</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.38.1 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.38.1</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🖥️</span><span>Super admin page uses the full screen on a computer too, with the shops side by side</span></div>

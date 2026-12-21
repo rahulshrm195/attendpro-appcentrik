@@ -4,7 +4,9 @@
 //   POST /auth/login       {id, password, bizId?, as?}         → ONE sign-in for everyone (v1.37.0): the
 //        Login ID + password says who it is — owner (owner username + password), team member
 //        (HR, accountant, manager: their login ID + password), staff (username + 4-digit PIN) or the
-//        shop kiosk (company code + kiosk PIN). If it fits in more than one place (rare), the answer is
+//        shop kiosk (company code + kiosk PIN). Login ID "superadmin" + the super admin password →
+//        the super admin (the ID is reserved: no owner or team login can take it).
+//        If it fits in more than one place (rare), the answer is
 //        409 {error:{code:'choose'}, choices:[{bizId, name, as}]}: send again with that bizId and as.
 //   (The older /auth/owner, /auth/staff, /auth/kiosk stay for app versions before v1.37.0.)
 //   POST /auth/company     {companyCode}                       → the shop's public details
@@ -126,6 +128,11 @@ async function login(ctx) {
   const onlyAs = typeof ctx.body.as === 'string' ? ctx.body.as : null;
   const key = 'login:' + lid;
   await checkLimit(ctx, key);
+  if (lid === SUPERADMIN_ID) {
+    if (!await superadminMatches(ctx, password)) { await fail(ctx, key); throw wrong('Login ID or password incorrect'); }
+    await clearLimit(ctx, key);
+    return grant(ctx, { role: 'superadmin' }, {});
+  }
   const shops = (await ctx.db.list('businesses')).filter((b) => !onlyBiz || b.id === onlyBiz);
   const found = (await Promise.all(shops.map((b) => matchesIn(ctx, b, lid, password)))).flat()
     .filter((m) => !onlyAs || m.as === onlyAs);
@@ -247,14 +254,19 @@ async function kioskLogin(ctx) {
   throw wrong('Wrong Kiosk PIN');
 }
 
+const SUPERADMIN_ID = 'superadmin';
+async function superadminMatches(ctx, password) {
+  const cfg = await ctx.db.get('meta/superadmin_config');
+  const sec = await ctx.db.get('meta_private/superadmin');
+  if (!cfg && !sec) throw new AuthError(409, 'not_set', 'Super admin not configured');
+  return secretMatches(password, sec && sec.data.password, cfg && cfg.data.password);
+}
+
 async function superadminLogin(ctx) {
   const password = str(ctx.body.password, 'password', false);
   const key = 'superadmin';
   await checkLimit(ctx, key);
-  const cfg = await ctx.db.get('meta/superadmin_config');
-  const sec = await ctx.db.get('meta_private/superadmin');
-  if (!cfg && !sec) throw new AuthError(409, 'not_set', 'Super admin not configured');
-  if (await secretMatches(password, sec && sec.data.password, cfg && cfg.data.password)) {
+  if (await superadminMatches(ctx, password)) {
     await clearLimit(ctx, key);
     return grant(ctx, { role: 'superadmin' }, {});
   }
@@ -389,6 +401,7 @@ async function teamDelete(ctx) {
 // A team Login ID can't be any shop's owner username, company code or team login, nor a staff username here
 async function loginIdFree(ctx, username, biz) {
   const taken = new AuthError(409, 'taken', 'That login ID is already used — pick another');
+  if (username === SUPERADMIN_ID) throw taken;
   for (const x of await ctx.db.list('businesses')) {
     if (low(x.data.ownerUser) === username || low(x.data.companyCode) === username) throw taken;
     if ((await ctx.db.list(`businesses/${x.id}/team`, [['username', '==', username]])).length) throw taken;
@@ -480,7 +493,7 @@ async function register(ctx) {
   if (!/^[a-z0-9._-]{2,40}$/.test(username)) throw new AuthError(400, 'bad_request', 'Username: 2–40 letters, numbers, . _ or -');
   const all = await ctx.db.list('businesses');
   if (all.some((x) => String(x.data.companyCode || '').toUpperCase() === code)) throw new AuthError(409, 'taken', 'That company code is already used — pick another');
-  if (all.some((x) => String(x.data.ownerUser || '').toLowerCase() === username)) throw new AuthError(409, 'taken', 'That owner username is already used — pick another');
+  if (username === SUPERADMIN_ID || all.some((x) => String(x.data.ownerUser || '').toLowerCase() === username)) throw new AuthError(409, 'taken', 'That owner username is already used — pick another');
   const bizId = 'biz_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
   const data = { name, location, ownerUser: username, companyCode: code, createdAt: new Date().toISOString() };
   await ctx.db.commit([
