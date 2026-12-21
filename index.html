@@ -134,7 +134,7 @@ async function registerDevice(force){
 
 // App version — shown beside the name in every top bar. Bump with each release
 // (together with the What's New entry and CACHE_NAME in sw.js).
-const APP_VERSION = 'v1.38.0';
+const APP_VERSION = 'v1.38.1';
 function showAppVersion(){
   document.querySelectorAll('.tb-title,.kiosk-title').forEach(function(el){
     var nx=el.nextElementSibling;
@@ -3999,7 +3999,7 @@ window.saLoadDashboard=async function(){
         html+=activeBiz.map(function(b){return renderBizCard(b,0,false);}).join('');
       }
       if(archivedBiz.length){
-        html+='<div style="font-size:11px;font-weight:700;color:var(--muted);margin:16px 0 8px;letter-spacing:.5px;">ARCHIVED ('+archivedBiz.length+')</div>';
+        html+='<div class="sa-sec" style="font-size:11px;font-weight:700;color:var(--muted);margin:16px 0 8px;letter-spacing:.5px;">ARCHIVED ('+archivedBiz.length+')</div>';
         html+=archivedBiz.map(function(b){return renderBizCard(b,0,true);}).join('');
       }
     document.getElementById('sa-biz-list').innerHTML=html||'<div class="empty-state"><div class="emoji">🏢</div>No businesses yet</div>';
@@ -6038,6 +6038,7 @@ textarea.form-input{resize:none;}
 .lp-title{text-align:center;}
 .lp-setup{padding:0 16px 48px;display:flex;flex-direction:column;gap:10px;max-width:400px;margin:0 auto;}
 .setup-wrap{padding:20px;max-width:440px;margin:0 auto;}
+.sa-wrap{padding:24px 20px;max-width:580px;margin:0 auto;}
 /* Computer (1100px+, like the owner desk): full width, not the phone frame.
    Sign-in: brand + features on the left, the form on the right. Setup: the three cards side by side. */
 @media(min-width:1100px){
@@ -6060,6 +6061,13 @@ textarea.form-input{resize:none;}
   .setup-wrap{max-width:1120px;padding:40px 32px 56px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 18px;align-items:stretch;}
   .setup-wrap>.section-title,.setup-wrap>.section-sub{grid-column:1/-1;}
   .setup-wrap>.btn{grid-column:3;}
+  /* Super admin: login box centred; dashboard full width, shops in a grid of cards */
+  #screen-superadmin{max-width:none!important;box-shadow:none!important;}
+  .sa-wrap{max-width:1240px;padding:32px 40px 56px;}
+  #sa-login-wrap{max-width:420px;margin:6vh auto 0;}
+  #sa-biz-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:16px;align-items:start;}
+  #sa-biz-list>.card{margin-bottom:0!important;}
+  #sa-biz-list>.sa-sec,#sa-biz-list>.empty-state{grid-column:1/-1;}
 }
 .feature-card{background:var(--s1);border:1px solid var(--border);border-radius:var(--rs);padding:14px 12px;}
 .feature-icon{font-size:22px;margin-bottom:6px;}
@@ -6373,7 +6381,7 @@ body.dk-body .sheet{border-radius:20px}
     <div class="landing-logo">AP</div>
     <div class="lp-name">AttendPro</div>
     <div class="lp-tag">Attendance, payroll, leave and advances for your shops.<br>One sign-in for the owner, HR, accountant, staff and the shop kiosk.</div>
-    <span class="lp-ver">v1.38.0</span>
+    <span class="lp-ver">v1.38.1</span>
   </div>
   <div class="lp-form">
     <div class="card">
@@ -7106,7 +7114,7 @@ body.dk-body .sheet{border-radius:20px}
 
 <!-- ══ SUPER ADMIN ══ -->
 <div class="screen" id="screen-superadmin">
-  <div style="padding:24px 20px;max-width:580px;margin:0 auto;">
+  <div class="sa-wrap">
     <!-- Login -->
     <div id="sa-login-wrap">
       <div style="text-align:center;padding:40px 0 24px;">
@@ -7392,7 +7400,7 @@ window.joinBusiness = async function(){
     <div class="card-sm" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div><div style="font-family:var(--fh);font-size:14px;font-weight:700;">AttendPro</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Staff Management Platform</div></div>
-        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.38.0</span>
+        <span style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.2);border-radius:20px;padding:3px 10px;">v1.38.1</span>
       </div>
     </div>
     <div class="card-sm" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
@@ -7400,11 +7408,21 @@ window.joinBusiness = async function(){
       <button class="btn btn-ghost btn-sm" onclick="toggleNotifications()" id="notif-toggle-btn">Enable</button>
     </div>
     <div style="font-family:var(--fh);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">📋 What's New</div>
+    <!-- v1.38.1 -->
+    <div style="margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.38.1</span>
+        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🖥️</span><span>Super admin page uses the full screen on a computer too, with the shops side by side</span></div>
+      </div>
+    </div>
+    <div style="height:1px;background:var(--border);margin-bottom:16px;"></div>
     <!-- v1.38.0 -->
     <div style="margin-bottom:16px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <span style="font-family:var(--fh);font-size:13px;font-weight:700;color:var(--accent);">v1.38.0</span>
-        <span style="font-size:10px;font-weight:700;color:var(--green);background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.2);border-radius:10px;padding:2px 7px;">CURRENT</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         <div style="font-size:13px;display:flex;gap:8px;"><span style="color:var(--green);flex-shrink:0;font-weight:700;">🖥️</span><span>On a computer, the sign-in and new-business screens now use the full screen like the owner desk, instead of a narrow phone-sized column</span></div>
