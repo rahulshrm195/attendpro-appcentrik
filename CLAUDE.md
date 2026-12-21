@@ -15,6 +15,10 @@
     LAYOUT"). Both use the same functions: salary = `computePayroll()`,
     payment = `recordPayment()`, edits/approvals = the classic functions.
     Never add payroll math to the desk.
+    Desk Settings (v1.40.0): the classic `#owner-settings` page hosted in a two-pane view: section menu
+    on the left (`dkSettings`, `dkSetPick`, last section in `ap_set_sel`), only the chosen
+    `details.set-group` (open + `.dk-sel`) on the right with its cards in a grid. New settings: add a
+    `.card` inside a group's `.sg-body` (or a new `details.set-group`) — both layouts pick it up.
 - `shared/payroll.js` — THE salary calculation (`calcPayroll`, `cfgForMonth`,
   `salaryCfgFor`, …), pure maths with no database. The app imports it
   (`computePayroll()` in index.html only loads the data) and so does the Worker
